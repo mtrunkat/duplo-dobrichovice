@@ -14,7 +14,7 @@ bricks and baseplates.
     after the photographs: tiled roofs, profiled cornices, window surrounds, a finer stone plinth with brick
     quoins, gutters and downpipes. The same 92 parts. See [Light variant with details](#light-variant-with-details).
 * **Assembly manual (Czech):** [`variants/original/Vila_Blazenka_navod.pdf`](variants/original/Vila_Blazenka_navod.pdf),
-  20 pages A4 landscape. It covers printing, all 24 part types and 12 build steps with layer plans. The light variant has its own
+  23 pages A4 landscape. It covers printing, all 24 part types, every one of the 92 parts with its facade turned to the reader, and 12 build steps with layer plans. The light variant has its own
   edition, [`variants/light/Vila_Blazenka_navod_lehky.pdf`](variants/light/Vila_Blazenka_navod_lehky.pdf), with one extra page about the hollow parts,
   and so has the detailed one, [`variants/light_detail/Vila_Blazenka_navod_lehky_detail.pdf`](variants/light_detail/Vila_Blazenka_navod_lehky_detail.pdf),
   with two more pages about the details.

@@ -5,10 +5,11 @@
 
 The variant is the folder of the opened kit.blend (variants/original, light or light_detail).
 
-Groups: hero views exploded open steps types plates calib (all of them when none is given),
+Groups: hero views exploded open steps types parts plates calib (all of them when none is given),
 for the hollow variants also hollow (undersides of hollow parts next to the original ones,
 the test bricks), and for light_detail also detail (close-ups of the facade; render them for
-variants/original as well, the manual sets them side by side).
+variants/original as well, the manual sets them side by side). `parts` renders every part
+on its own with its facade turned to the camera.
 `quick` renders with few samples, `s=N` limits the steps group to step N.
 Output: manual/img/<variant>/*.png (transparent background with a shadow). A full run takes ~35 min on CPU.
 """
@@ -29,7 +30,7 @@ IMG = os.path.join(HERE, "img", os.path.basename(ROOT))
 os.makedirs(IMG, exist_ok=True)
 ARGS = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
 VAR = os.path.basename(ROOT)
-WANT = set(ARGS) or {"hero", "views", "exploded", "open", "steps", "types", "plates", "calib"} | (
+WANT = set(ARGS) or {"hero", "views", "exploded", "open", "steps", "types", "parts", "plates", "calib"} | (
     {"hollow"} if VAR in ("light", "light_detail") else set()) | (
     {"detail"} if VAR == "light_detail" else set())
 QUICK = "quick" in WANT
@@ -371,6 +372,96 @@ if "types" in WANT:
                 extra=[cen + Vector((sx * r, sy * r, sz * 25)) for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)])
         shoot(f"type_{g['type']}")
         o.location = BASE_LOC[rep]
+
+def outside_sides(n):
+    """Which of the part's sides (+x, -x, +y, -y) face out of the house.
+
+    Footprint of every part at the height of this one (bounding boxes on a 2 mm grid), filled
+    from the edge of the grid: a side faces out when most points just beyond it are outside."""
+    G = 2.0
+
+    def box(o):
+        bb = [o.matrix_world @ Vector(c) for c in o.bound_box]
+        return [min(p[i] for p in bb) for i in range(3)], [max(p[i] for p in bb) for i in range(3)]
+    lo, hi = box(PARTS[n])
+    zm = (lo[2] + hi[2]) / 2
+    boxes = []
+    for m, o in PARTS.items():
+        if m.startswith(("S-", "T-")) or m == "SCH":
+            continue
+        a, b = box(o)
+        if a[2] < zm < b[2]:
+            boxes.append((a, b))
+    X0 = min(a[0] for a, _ in boxes) - 10
+    Y0 = min(a[1] for a, _ in boxes) - 10
+    nx = int((max(b[0] for _, b in boxes) + 10 - X0) / G) + 1
+    ny = int((max(b[1] for _, b in boxes) + 10 - Y0) / G) + 1
+    occ = [[False] * ny for _ in range(nx)]
+    for a, b in boxes:
+        for i in range(max(int((a[0] - X0) / G), 0), min(int((b[0] - X0) / G) + 1, nx)):
+            for j in range(max(int((a[1] - Y0) / G), 0), min(int((b[1] - Y0) / G) + 1, ny)):
+                occ[i][j] = True
+    out = [[False] * ny for _ in range(nx)]
+    stack = [(i, j) for i in range(nx) for j in (0, ny - 1)] + [(i, j) for i in (0, nx - 1) for j in range(ny)]
+    while stack:
+        i, j = stack.pop()
+        if 0 <= i < nx and 0 <= j < ny and not out[i][j] and not occ[i][j]:
+            out[i][j] = True
+            stack += [(i + 1, j), (i - 1, j), (i, j + 1), (i, j - 1)]
+
+    def is_out(x, y):
+        i, j = int((x - X0) / G), int((y - Y0) / G)
+        return not (0 <= i < nx and 0 <= j < ny) or out[i][j]
+    sides = []
+    for d, (ax, s) in {(1, 0): (0, 1), (-1, 0): (0, -1), (0, 1): (1, 1), (0, -1): (1, -1)}.items():
+        o = 1 - ax
+        edge = (hi if s > 0 else lo)[ax] + s * 3 * G
+        pts = []
+        for t in (0.15, 0.3, 0.5, 0.7, 0.85):
+            u = lo[o] + t * (hi[o] - lo[o])
+            pts.append(is_out(edge, u) if ax == 0 else is_out(u, edge))
+        if sum(pts) >= 3:
+            sides.append(Vector((d[0], d[1], 0)))
+    return sides
+
+
+if "parts" in WANT:
+    # every part on its own, turned (quarter turns about Z) so that its facade faces the camera
+    PDIR = Vector((-0.8, -1.0, 0.8))
+    paint(lambda n, m: M_ACC)
+    reset_loc()
+    flat = Vector((PDIR.x, PDIR.y, 0)).normalized()
+    for n in ALL:
+        o = PARTS[n]
+        m0 = o.matrix_world.copy()
+        q = 0
+        if not n.startswith(("S-", "T-")) and n != "SCH":
+            sides = outside_sides(n)
+            if sides:
+                score = lambda k: sum((Matrix.Rotation(k * math.pi / 2, 3, "Z") @ v).dot(flat) for v in sides)
+                q = max(range(4), key=score)
+        bb = [m0 @ Vector(c) for c in o.bound_box]
+        cx = sum(p.x for p in bb) / 8
+        cy = sum(p.y for p in bb) / 8
+        zmin = min(p.z for p in bb)
+        o.matrix_world = (Matrix.Translation((cx, cy, 0)) @ Matrix.Rotation(q * math.pi / 2, 4, "Z")
+                          @ Matrix.Translation((-cx, -cy, -zmin)) @ m0)
+        show([n])
+        bpy.context.view_layer.update()
+        bb = [o.matrix_world @ Vector(c) for c in o.bound_box]
+        h = max(p.z for p in bb)
+        if n.startswith("S-"):
+            fit(PDIR, [n], ortho=True, margin=0.94, res=(640, 600))
+        else:
+            # each part fills its picture, but small parts get at least a 2 x 2 stud frame
+            r = 24
+            fit(PDIR, [n], ortho=True, margin=0.94, res=(640, 600),
+                extra=[Vector((cx + sx * r, cy + sy * r, z)) for sx in (-1, 1) for sy in (-1, 1)
+                       for z in (0, max(h, 26))])
+        print("PARTDIR", n, q)
+        shoot(f"part_{n}", samples=32)
+        o.matrix_world = m0
+    reset_loc()
 
 if WANT & {"plates", "calib", "hollow"}:
     for o in PARTS.values():

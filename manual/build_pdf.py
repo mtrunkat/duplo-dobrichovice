@@ -788,6 +788,32 @@ def page_catalog(c, items, part, nparts):
     footer(c, "Přehled dílů")
 
 
+def page_parts(c, items, part, nparts):
+    """All parts one by one, in build order, each turned with its facade to the reader."""
+    bg(c)
+    x = M
+    overline(c, x, H - 58, f"Všechny díly · {part}/{nparts}")
+    if part == 1:
+        text(c, x, H - 96, "Díl po dílu", "Disp", 30, INK)
+        text(c, x + 156, H - 96, f"{len(ALL)} dílů v pořadí stavby, fasádou k tobě", "SansL", 12, INK2)
+        text(c, W - M, H - 96, "Kostky stejného typu mají stejné výstupky a liší se fasádou. Poznáš je podle čísla.",
+             "Sans", 7.6, MUTED, anchor="right")
+    else:
+        text(c, x, H - 96, "Díl po dílu", "Disp", 30, INK)
+    cols, rows = 8, 4
+    gx, gy = M, 40
+    gw, gh = W - 2 * M, H - 116 - gy
+    cw, ch = (gw - (cols - 1) * 8) / cols, (gh - (rows - 1) * 8) / rows
+    for k, (u, step) in enumerate(items):
+        cx = gx + (k % cols) * (cw + 8)
+        cy = gy + (rows - 1 - k // cols) * (ch + 8)
+        card(c, cx, cy, cw, ch, CARD, 8)
+        draw_img(c, f"part_{u}", cx + 4, cy + 20, cw - 8, ch - 22, bg=(251, 249, 245), trim=False)
+        text(c, cx + 8, cy + 8, u, "SansB", 8.4, INK)
+        text(c, cx + cw - 8, cy + 8, f"krok {step}", "Sans", 6.2, MUTED, anchor="right")
+    footer(c, "Přehled dílů")
+
+
 def page_step(c, k, s):
     bg(c)
     n = len(STEPS)
@@ -1018,6 +1044,12 @@ def build():
     c.showPage()
     page_catalog(c, TYPES[12:], 2, 2)
     c.showPage()
+    order = [(u, k) for k, st in enumerate(STEPS, 1) for u in st["ids"]]
+    per = 32
+    chunks = [order[i:i + per] for i in range(0, len(order), per)]
+    for i, ch in enumerate(chunks, 1):
+        page_parts(c, ch, i, len(chunks))
+        c.showPage()
     for k, s in enumerate(STEPS, 1):
         page_step(c, k, s)
         c.showPage()
