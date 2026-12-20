@@ -1,0 +1,30 @@
+# Source material not for publishing
+#   architects' SketchUp model (third-party work)
+*.skp
+#   original photos (with EXIF/GPS) and the scanned building plan;
+#   cleaned copies of the photos are in docs/photos/
+/photos/
+
+# Manual renders and the PDF image cache (reproducible, ~140 MB;
+# regenerate with manual/render_manual.py, about 35 min on CPU)
+/manual/img/
+/manual/img_pdf/
+
+# Blender backups and autosaves
+*.blend1
+*.blend2
+*.blend@
+quit.blend
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
