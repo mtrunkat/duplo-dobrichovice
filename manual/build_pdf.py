@@ -2,7 +2,12 @@
 (render_manual.py). The manual itself is in Czech, so all printed strings here are Czech.
 
     pip install reportlab pillow
-    python3 manual/build_pdf.py          # -> manual/Vila_Blazenka_navod.pdf
+    python3 manual/build_pdf.py          # -> variants/original/Vila_Blazenka_navod.pdf
+    python3 manual/build_pdf.py light    # -> variants/light/Vila_Blazenka_navod_lehky.pdf
+    python3 manual/build_pdf.py light_detail
+                                  # -> variants/light_detail/Vila_Blazenka_navod_lehky_detail.pdf
+
+The images come from manual/img/<variant>/ (render_manual.py).
 
 Every build runs a text-overflow check (text outside the page, overlapping text, text across
 a card edge or an image, lines wider than their column) and prints the result.
@@ -23,13 +28,31 @@ from reportlab.pdfgen import canvas
 from reportlab.platypus import Paragraph
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-KIT = os.path.join(os.path.dirname(HERE), "kit")
+VARIANT = sys.argv[1] if len(sys.argv) > 1 else "original"
+if VARIANT not in ("original", "light", "light_detail"):
+    sys.exit(f"unknown variant {VARIANT!r} (use original, light or light_detail)")
+LIGHT = VARIANT in ("light", "light_detail")       # hollow parts
+DETAIL = VARIANT == "light_detail"                 # richer facade
+KIT = os.path.join(os.path.dirname(HERE), "variants", VARIANT)
+KIT_REL = f"variants/{VARIANT}"
 sys.path.insert(0, HERE)
 import manual_data as MD  # noqa: E402
 
-IMG = os.path.join(HERE, "img")
-CACHE = os.path.join(HERE, "img_pdf")
-OUT = os.path.join(HERE, "Vila_Blazenka_navod.pdf")
+IMG = os.path.join(HERE, "img", VARIANT)
+CACHE = os.path.join(HERE, "img_pdf", VARIANT)
+OUT = os.path.join(KIT, {"original": "Vila_Blazenka_navod.pdf", "light": "Vila_Blazenka_navod_lehky.pdf",
+                         "light_detail": "Vila_Blazenka_navod_lehky_detail.pdf"}[VARIANT])
+VNAME = {"original": "", "light": " · lehká verze", "light_detail": " · lehká verze s detaily"}[VARIANT]
+
+# Filament and time of the variants, PrusaSlicer 2.9.4, Original Prusa MK4, 0.20mm QUALITY,
+# Generic PLA, default settings (2 perimeters, 15 % infill), every part sliced on its own:
+# (kind, full g, light g, light with details g)
+SLICED = [("Kostky (74)", 770, 564, 562), ("Střechy (2)", 357, 120, 177),
+          ("Okna a dveře (12)", 110, 110, 114), ("Okna arkýře, stříšky, schody", 30, 30, 31)]
+SLICED_TOTAL = (1267, 824, 885)     # g
+SLICED_HOURS = (86.1, 86.4, 94.3)   # sum of single-part prints
+COL = 3 if DETAIL else 2                    # which column is this variant's
+KG = "≈ " + f"{SLICED_TOTAL[COL - 1] / 1000:.2f}".replace(".", ",") + " kg" if LIGHT else "≈ 1,5 kg"
 os.makedirs(CACHE, exist_ok=True)
 
 W, H = landscape(A4)
@@ -101,7 +124,7 @@ assert sorted(u for s in STEPS for u in s["ids"]) == ALL, "the steps do not cove
 # ---------------------------------------------------------------- images
 def img(name, bg=PAPER_RGB, trim=True, pad=0.02, maxw=2200):
     """Transparent PNG -> JPEG on the given background, trimmed to content. Returns (path, w, h)."""
-    key = f"{name}_{'%02x%02x%02x' % bg}_{int(trim)}.jpg"
+    key = f"{name.replace('/', '_').replace('.', '')}_{'%02x%02x%02x' % bg}_{int(trim)}.jpg"
     out = os.path.join(CACHE, key)
     src = os.path.join(IMG, name + ".png")
     if not os.path.exists(out) or os.path.getmtime(out) < os.path.getmtime(src):
@@ -389,11 +412,14 @@ def page_cover(c):
     x = M + 8
     c.setFillColor(ACC)
     c.rect(x, H - 92, 26, 3.2, stroke=0, fill=1)
-    overline(c, x, H - 112, "Stavebnice kompatibilní s Duplo®")
+    overline(c, x, H - 112, "Stavebnice kompatibilní s Duplo®" + (VNAME))
     text(c, x - 2, H - 205, "Vila", "Disp", 76, INK)
     text(c, x - 2, H - 282, "Blaženka", "Disp", 76, INK)
     para(c, "Rodinný dům z Dobřichovic jako stavebnice pro 3D tisk. 92 dílů z jediného filamentu, "
-            "které do sebe zacvaknou stejně jako Duplo kostky.", x, H - 312, 250, "lead")
+            "které do sebe zacvaknou stejně jako Duplo kostky."
+         + {"original": "", "light": " Lehká verze s dutými díly.",
+            "light_detail": " Lehká verze s dutými díly a bohatší fasádou podle fotografií."}[VARIANT],
+         x, H - 312, 250, "lead")
     # numbers
     y = 128
     stats = [("92", "dílů"), ("12", "kroků"), ("1 : 52", "měřítko")]
@@ -405,7 +431,7 @@ def page_cover(c):
     c.setStrokeColor(LINE)
     c.setLineWidth(0.6)
     c.line(x, 86, W * 0.40 - 40, 86)
-    text(c, x, 64, "Návod ke stavbě a tisku", "SansSB", 9, INK)
+    text(c, x, 64, "Návod ke stavbě a tisku" + (VNAME), "SansSB", 9, INK)
     text(c, x, 50, "Dobřichovice · model domu v měřítku 1 : 52", "Sans", 8, MUTED)
     PAGE_NO[0] += 1
 
@@ -423,7 +449,7 @@ def page_intro(c):
             "kostky a podložky. Uvnitř je dům dutý a obě střechy jdou sundat.", x, H - 262, 250, "bodyL")
     # key figures
     stats = [("92", "dílů ve 24 typech"), ("7", "vrstev kostek"), ("4", "tiskové desky"),
-             ("23 cm", "výška hotového domu"), ("≈ 1,5 kg", "PLA"), ("15 × 14", "výstupků půdorys")]
+             ("23 cm", "výška hotového domu"), (KG, "PLA" + (", díly duté" if LIGHT else "")), ("15 × 14", "výstupků půdorys")]
     y0 = 172
     for k, (big, small) in enumerate(stats):
         cx = x + (k % 2) * 135
@@ -488,8 +514,11 @@ def page_print(c):
         text(c, x + 9, yy, str(n), "SansB", 9, HexColor("#FFFFFF"), anchor="center")
     num(1, y)
     text(c, x + 26, y, "Kalibrace", "SansSB", 11.5, INK)
-    para(c, "Nejdřív vytiskni 4 zkušební kostky ze složky <b>kit/calibration/</b>. Číslo kostky poznáš podle počtu "
-            "svislých zářezů. Zkus je nacvaknout na originální Duplo kostku a nasadit na ně originální Duplo. "
+    para(c, f"Nejdřív vytiskni 4 zkušební kostky ze složky <b>{KIT_REL}/calibration/</b>. Číslo kostky poznáš podle počtu "
+            "svislých zářezů. "
+         + ("Zkus je nacvaknout na Duplo a nasadit na ně Duplo. " if DETAIL else
+            "Zkus je nacvaknout na originální Duplo kostku a nasadit na ně originální Duplo. ")
+         + 
             "Výchozí je varianta 3 (dutina 9,5 mm, výstupek Ø 9,4 mm). Když sedí líp jiná, uprav "
             "<font name='SansSB'>SOCKET_W</font> a <font name='SansSB'>STUD_D</font> v kit/build_kit.py.",
          x + 26, y - 8, 270, "body")
@@ -500,7 +529,9 @@ def page_print(c):
     num(2, y2)
     text(c, x + 26, y2, "Nastavení tiskárny", "SansSB", 11.5, INK)
     rows = [("Materiál", "PLA, jedna barva"), ("Tryska / vrstva", "0,4 mm / 0,2 mm"),
-            ("Stěny", "3 perimetry, 4–5 horních a spodních vrstev"), ("Výplň", "15 %"),
+            ("Stěny", "2 perimetry (výchozí), díly jsou duté") if LIGHT else
+            ("Stěny", "3 perimetry, 4–5 horních a spodních vrstev"),
+            ("Výplň", "15 % (jen v plných místech)" if LIGHT else "15 %"),
             ("Podpěry", "žádné"), ("Sloní noha", "kompenzace zapnutá")]
     yy = y2 - 22
     for k, (a, b) in enumerate(rows):
@@ -517,7 +548,7 @@ def page_print(c):
     c.circle(num_x + 9, H - 127, 9, stroke=0, fill=1)
     text(c, num_x + 9, H - 130, "3", "SansB", 9, HexColor("#FFFFFF"), anchor="center")
     text(c, x3 + 26, H - 130, "Čtyři tiskové desky", "SansSB", 11.5, INK)
-    para(c, "Ve složce <b>kit/plates_dense/</b> je celá stavebnice na 4 deskách 240 × 240 mm (mezera aspoň "
+    para(c, f"Ve složce <b>{KIT_REL}/plates_dense/</b> je celá stavebnice na 4 deskách 240 × 240 mm (mezera aspoň "
             "4 mm). Díly jsou natočené tak, aby se tiskly bez podpěr, okna leží lícem nahoru.",
          x3 + 26, H - 138, 420, "body")
     counts = {}
@@ -538,6 +569,182 @@ def page_print(c):
         text(c, cx + 60, cy + 16, f"{counts.get(k, '?')} dílů", "SansM", 8, ACC)
         text(c, cx + 12, cy + 6, notes[k], "Sans", 6.8, MUTED)
     footer(c, "Tisk")
+
+
+def fmt(v, d=0):
+    return f"{v:,.{d}f}".replace(",", " ").replace(".", ",")
+
+
+def page_light(c):
+    """Light variant: what is different, the numbers and the test bricks."""
+    bg(c)
+    x = M
+    overline(c, x, H - 58, "Lehká verze")
+    text(c, x, H - 96, "Zvenku stejná, uvnitř dutá", "Disp", 30, INK)
+    para(c, "Všechny kostky, arkýř a obě střechy jsou uvnitř duté. Zvenku se nezměnilo nic: stejné "
+            "kameny, římsy, okna, nápisy i výstupky. Stěny kostek mají 0,9 mm, tedy přesně dva "
+            "perimetry trysky 0,4 mm, strop pod výstupky také 0,9 mm. Výstupky drží žebra na "
+            "stěnách a duté čepy, střechy jsou skořepiny s trubkami pro výstupky. Okna a dveře "
+            "zůstaly plné, protože jsou skoro celé z otvorů.", x, H - 116, 330, "body")
+    # numbers
+    y = H - 250
+    text(c, x, y, "FILAMENT PODLE PRUSASLICERU", "SansSB", 6.8, INK2, spacing=1.3)
+    text(c, x + 200, y, "PLNÁ", "SansSB", 6.8, INK2, spacing=1.3, anchor="right")
+    text(c, x + 265, y, "S DETAILY" if DETAIL else "LEHKÁ", "SansSB", 6.8, ACC, spacing=1.3, anchor="right")
+    text(c, x + 330, y, "ÚSPORA", "SansSB", 6.8, INK2, spacing=1.3, anchor="right")
+    yy = y - 20
+    for k, row in enumerate(SLICED):
+        name, a, b = row[0], row[1], row[COL]
+        if k % 2 == 0:
+            c.setFillColor(CARD)
+            c.rect(x, yy - 6, 335, 18, stroke=0, fill=1)
+        text(c, x + 6, yy, name, "Sans", 8.4, INK)
+        text(c, x + 200, yy, f"{a} g", "Sans", 8.4, INK2, anchor="right")
+        text(c, x + 265, yy, f"{b} g", "SansM", 8.4, INK, anchor="right")
+        text(c, x + 330, yy, f"{round(100 * (a - b) / a)} %" if a > b else "–", "Sans", 8.4, INK2,
+             anchor="right")
+        yy -= 18
+    c.setStrokeColor(INK2)
+    c.setLineWidth(0.6)
+    c.line(x, yy + 10, x + 335, yy + 10)
+    a, b = SLICED_TOTAL[0], SLICED_TOTAL[COL - 1]
+    yy -= 6
+    text(c, x + 6, yy, "Celkem", "SansSB", 9.5, INK)
+    text(c, x + 200, yy, f"{fmt(a)} g", "SansSB", 9.5, INK2, anchor="right")
+    text(c, x + 265, yy, f"{b} g", "SansB", 9.5, ACC, anchor="right")
+    text(c, x + 330, yy, f"{round(100 * (a - b) / a)} %", "SansSB", 9.5, INK, anchor="right")
+    para(c, f"Original Prusa MK4, tryska 0,4 mm, profil 0,20 mm QUALITY, Generic PLA, výchozí nastavení "
+            "(2 perimetry, výplň 15 %). "
+         + (f"Proti lehké verzi bez detailů je to o {SLICED_TOTAL[2] - SLICED_TOTAL[1]} g víc "
+            "(hlavně tašky, hřebenáče a žlaby na střechách) a tisk trvá asi "
+            f"{fmt(SLICED_HOURS[2])} h místo {fmt(SLICED_HOURS[1])} h: tašky, kameny a římsy mají "
+            "mnohem víc obrysů." if DETAIL else
+            f"Čas tisku se skoro nezmění, asi {fmt(SLICED_HOURS[1])} h: tiskárna objíždí stejné "
+            "obrysy a dutina má vlastní vnitřní stěny."),
+         x, yy - 14, 335, "small")
+    # test bricks
+    yt = 166
+    text(c, x, yt, "Zkušební kostky", "SansSB", 11.5, INK)
+    para(c, f"Nejdřív vytiskni 6 dutých kostek ze složky <b>variants/light/test_bricks/</b>: 2×2, 2×3 "
+            "a 2×4 se stěnou 0,9 mm (jako stavebnice) a 1,3 mm (3 perimetry). Tloušťka je vyrytá "
+            "na boku. Zkus, jak drží na Duplo a jak jsou pevné.", x, yt - 8, 205, "body")
+    card(c, x + 215, 44, 120, 128, HexColor("#EEE7DC"), 10)
+    draw_img(c, "test_bricks", x + 219, 48, 112, 120, bg=(238, 231, 220))
+    # pictures: undersides, original left, light right
+    x2 = 400
+    cw = W - M - x2
+    ch = (H - 84 - 40 - 12) / 2
+    for k, (nm, cap) in enumerate((("hollow_brick", "Kostka zespodu · plná a lehká"),
+                                   ("hollow_roof", "Střecha věže zespodu · plná a lehká"))):
+        cy = 40 + (1 - k) * (ch + 12)
+        card(c, x2, cy, cw, ch, HexColor("#EEE7DC"), 12)
+        draw_img(c, nm, x2 + 8, cy + 22, cw - 16, ch - 28, bg=(238, 231, 220))
+        text(c, x2 + 14, cy + 12, cap.upper(), "SansSB", 6.6, INK2, spacing=1.2)
+    footer(c, "Lehká verze")
+
+
+def photo(c, path, x, y, w, h, focus=(0.5, 0.5)):
+    """A photograph cropped to fill the box (x, y, w, h); focus = the point kept in view (0..1)."""
+    key = os.path.join(CACHE, "photo_" + os.path.basename(path).split(".")[0] + f"_{int(w)}x{int(h)}.jpg")
+    if not os.path.exists(key) or os.path.getmtime(key) < os.path.getmtime(path):
+        im = Image.open(path).convert("RGB")
+        r = w / h
+        if im.width / im.height > r:
+            cw, chh = int(im.height * r), im.height
+        else:
+            cw, chh = im.width, int(im.width / r)
+        x0 = int(min(max(focus[0] * im.width - cw / 2, 0), im.width - cw))
+        y0 = int(min(max(focus[1] * im.height - chh / 2, 0), im.height - chh))
+        im.crop((x0, y0, x0 + cw, y0 + chh)).save(key, quality=88, optimize=True)
+    c.drawImage(key, x, y, w, h)
+    IMGS.append((x, y, x + w, y + h, os.path.basename(path)))
+
+
+PHOTOS = os.path.join(os.path.dirname(HERE), "docs", "photos")
+
+
+def render_cover(c, path, x, y, w, h, focus, key):
+    """A render (transparent PNG) on the card colour, cropped to fill the box."""
+    out = os.path.join(CACHE, f"cover_{key}_{int(w)}x{int(h)}.jpg")
+    if not os.path.exists(out) or os.path.getmtime(out) < os.path.getmtime(path):
+        im = Image.open(path).convert("RGBA")
+        base = Image.new("RGBA", im.size, (238, 231, 220, 255))
+        base.alpha_composite(im)
+        im = base.convert("RGB")
+        r = w / h
+        if im.width / im.height > r:
+            cw, chh = int(im.height * r), im.height
+        else:
+            cw, chh = im.width, int(im.width / r)
+        x0 = int(min(max(focus[0] * im.width - cw / 2, 0), im.width - cw))
+        y0 = int(min(max(focus[1] * im.height - chh / 2, 0), im.height - chh))
+        im.crop((x0, y0, x0 + cw, y0 + chh)).save(out, quality=88, optimize=True)
+    c.drawImage(out, x, y, w, h)
+    IMGS.append((x, y, x + w, y + h, key))
+
+
+def page_detail(c):
+    """light_detail: what the facade gained, with a photograph of the house."""
+    bg(c)
+    x = M
+    overline(c, x, H - 58, "Podle fotografií")
+    text(c, x, H - 96, "Víc detailů na fasádě", "Disp", 30, INK)
+    para(c, "Tahle verze je stejně lehká a skládá se ze stejných 92 dílů jako lehká verze. Fasáda "
+            "ale dostala to, co je na domě vidět na fotkách a co zjednodušený model vynechal. Všechno "
+            "nové má spodní plochy nejvýš 45° od svislice, takže se dál tiskne bez podpěr.",
+         x, H - 116, 330, "body")
+    items = [("Střechy", "pálené tašky v řadách s vystupujícími hranami, spáry mezi taškami, "
+                         "hřebenáče na hřebenech a nárožích, podokapní žlaby"),
+             ("Sokl", "menší kameny se zkosenými hranami, cihlové nárožní kvádry, cihlová "
+                      "římsa s maltovými spárami"),
+             ("Římsy", "profilované kordonové římsy, hlubší hlavní římsa křídla, na věži vlys "
+                       "a třístupňová římsa"),
+             ("Okna", "šambrány ve dvou stupních, parapety, nad okny přízemí vlys a nadokenní "
+                      "římsa, příčky v nadsvětlících, mříže, kazetové dveře, prkenné sklepní dveře"),
+             ("Detaily", "dešťové svody s objímkami, komín s cihlovými spárami a krakorcovou hlavou, "
+                         "orámované slepé okno mezi okny do ulice")]
+    yy = H - 205
+    for k, (a, b) in enumerate(items):
+        c.setFillColor(ACC)
+        c.circle(x + 4, yy + 3, 2.2, stroke=0, fill=1)
+        text(c, x + 14, yy, a, "SansSB", 9, INK)
+        para(c, b, x + 78, yy + 8.5, 252, "body")
+        yy -= 52
+    # right: photograph of the street front and the same view of the model
+    x2 = 380
+    cw = W - M - x2
+    hh = (H - 84 - 40 - 12) / 2
+    card(c, x2, 40 + hh + 12, cw, hh, HexColor("#EEE7DC"), 12)
+    photo(c, os.path.join(PHOTOS, "photo_4.jpg"), x2 + 8, 40 + hh + 12 + 22, cw - 16, hh - 30, (0.62, 0.42))
+    text(c, x2 + 14, 40 + hh + 12 + 12, "DŮM Z ULICE · FOTOGRAFIE", "SansSB", 6.6, INK2, spacing=1.2)
+    card(c, x2, 40, cw, hh, HexColor("#EEE7DC"), 12)
+    draw_img(c, "detail_street", x2 + 8, 40 + 22, cw - 16, hh - 30, bg=(238, 231, 220))
+    text(c, x2 + 14, 52, "MODEL · LEHKÁ VERZE S DETAILY", "SansSB", 6.6, INK2, spacing=1.2)
+    footer(c, "Detaily")
+
+
+def page_compare(c):
+    """light_detail: the same close-ups of the plain and of the detailed model."""
+    bg(c)
+    x = M
+    overline(c, x, H - 58, "Dřív a teď")
+    text(c, x, H - 96, "Stejný dům, víc řemesla", "Disp", 30, INK)
+    rows = [("detail_street", "Okna do ulice", (0.5, 0.5)), ("detail_roof", "Střechy a komín", (0.5, 0.62)),
+            ("detail_plinth", "Kamenný sokl", (0.5, 0.45))]
+    cw = (W - 2 * M - 12) / 2
+    top = H - 134
+    rh = (top - 40 - 2 * 10) / 3
+    text(c, x + 6, top + 6, "LEHKÁ VERZE", "SansSB", 6.8, INK2, spacing=1.3)
+    text(c, x + cw + 18, top + 6, "LEHKÁ VERZE S DETAILY", "SansSB", 6.8, ACC, spacing=1.3)
+    for k, (nm, cap, focus) in enumerate(rows):
+        cy = top - (k + 1) * rh - k * 10
+        for j, d in enumerate((os.path.join(HERE, "img", "original"), IMG)):
+            cx = x + j * (cw + 12)
+            card(c, cx, cy, cw, rh, HexColor("#EEE7DC"), 10)
+            render_cover(c, os.path.join(d, nm + ".png"), cx + 6, cy + 20, cw - 12, rh - 26, focus,
+                         ("orig_" if j == 0 else "") + nm)
+            text(c, cx + 12, cy + 8, cap.upper(), "SansSB", 6.6, INK2, spacing=1.2)
+    footer(c, "Detaily")
 
 
 def page_catalog(c, items, part, nparts):
@@ -744,7 +951,8 @@ def page_specs(c):
             ("Vůle mezi díly", "0,1 mm na stranu (kostka N výstupků = N·16 − 0,2 mm)"),
             ("Měřítko", "1 : 52, jedna kostka na výšku = 1 m"),
             ("Hotový dům", "asi 23 × 23 × 22 cm, půdorys 15 × 14 výstupků"),
-            ("Materiál", "≈ 1,5 kg PLA, objem dílů 2,9 l")]
+            ("Materiál", f"{KG} PLA, díly duté, stěny 0,9 mm" if LIGHT
+             else "≈ 1,5 kg PLA, objem dílů 2,9 l")]
     yy = H - 130
     for k, (a, b) in enumerate(rows):
         if k % 2 == 0:
@@ -785,7 +993,8 @@ def build():
         check_page(c.getPageNumber())
         _show()
     c.showPage = show
-    c.setTitle("Vila Blaženka – návod ke stavebnici")
+    c.setTitle("Vila Blaženka – návod ke stavebnici"
+               + {"original": "", "light": " (lehká verze)", "light_detail": " (lehká verze s detaily)"}[VARIANT])
     c.setAuthor("Vila Blaženka")
     c.setSubject("Stavebnice kompatibilní s Duplo pro 3D tisk")
     c.setCreator("manual/build_pdf.py")
@@ -797,6 +1006,14 @@ def build():
     c.showPage()
     page_print(c)
     c.showPage()
+    if LIGHT:
+        page_light(c)
+        c.showPage()
+    if DETAIL:
+        page_detail(c)
+        c.showPage()
+        page_compare(c)
+        c.showPage()
     page_catalog(c, TYPES[:12], 1, 2)
     c.showPage()
     page_catalog(c, TYPES[12:], 2, 2)

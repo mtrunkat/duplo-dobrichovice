@@ -1,29 +1,37 @@
 """Renders for the assembly manual (Blender, Cycles). Run from the repository root:
 
     docker run --rm -v "$PWD":/w -w /w blender-local \\
-        blender -b kit/kit.blend -P manual/render_manual.py -- [group ...] [quick] [s=N]
+        blender -b variants/original/kit.blend -P manual/render_manual.py -- [group ...] [quick] [s=N]
 
-Groups: hero views exploded open steps types plates calib (all of them when none is given).
+The variant is the folder of the opened kit.blend (variants/original, light or light_detail).
+
+Groups: hero views exploded open steps types plates calib (all of them when none is given),
+for the hollow variants also hollow (undersides of hollow parts next to the original ones,
+the test bricks), and for light_detail also detail (close-ups of the facade; render them for
+variants/original as well, the manual sets them side by side).
 `quick` renders with few samples, `s=N` limits the steps group to step N.
-Output: manual/img/*.png (transparent background with a shadow). A full run takes ~35 min on CPU.
+Output: manual/img/<variant>/*.png (transparent background with a shadow). A full run takes ~35 min on CPU.
 """
 import math
 import os
 import sys
 
 import bpy
-from mathutils import Vector
+from mathutils import Matrix, Vector
 from bpy_extras.object_utils import world_to_camera_view
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import manual_data as MD  # noqa: E402
 
-ROOT = os.path.join(os.path.dirname(HERE), "kit")
-IMG = os.path.join(HERE, "img")
+ROOT = os.path.dirname(os.path.abspath(bpy.data.filepath))      # variants/<variant>
+IMG = os.path.join(HERE, "img", os.path.basename(ROOT))
 os.makedirs(IMG, exist_ok=True)
 ARGS = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
-WANT = set(ARGS) or {"hero", "views", "exploded", "open", "steps", "types", "plates", "calib"}
+VAR = os.path.basename(ROOT)
+WANT = set(ARGS) or {"hero", "views", "exploded", "open", "steps", "types", "plates", "calib"} | (
+    {"hollow"} if VAR in ("light", "light_detail") else set()) | (
+    {"detail"} if VAR == "light_detail" else set())
 QUICK = "quick" in WANT
 
 sc = bpy.context.scene
@@ -243,6 +251,21 @@ def shoot(name, samples=None):
     print("RENDER", name)
 
 
+def look(loc, target, lens=50, res=(1600, 1100)):
+    cam = CAM
+    sc.render.resolution_x, sc.render.resolution_y = res
+    cam.data.type = "PERSP"
+    cam.data.lens = lens
+    cam.data.shift_x = cam.data.shift_y = 0
+    cam.location = Vector(loc)
+    cam.rotation_euler = (Vector(target) - Vector(loc)).to_track_quat("-Z", "Y").to_euler()
+
+
+# close-ups (mm): the street windows of the wing, the roofs, the plinth at the tower's SE corner
+DETAIL_VIEWS = [("detail_street", (20, 420, 120), (90, 192, 70), 50),
+                ("detail_roof", (330, 340, 330), (150, 110, 185), 50),
+                ("detail_plinth", (370, -170, 95), (205, 15, 35), 45)]
+
 SW = (-0.62, -1.0, 0.62)       # garden / south-west
 NE = (0.75, 0.95, 0.62)        # street / north-east
 NW = (-0.85, 0.9, 0.42)        # street / north-west
@@ -267,6 +290,14 @@ if "views" in WANT:
     for nm, d in (("view_nw", NW), ("view_ne", NE), ("view_se", SE), ("view_sw", SW)):
         fit(d, HOUSE, lens=70, margin=0.84, res=(1600, 1300))
         shoot(nm)
+
+if "detail" in WANT:
+    # close-ups of the facade from fixed cameras (the same for every variant, so they compare)
+    show(ALL)
+    paint(lambda n, m: COLOR.get(m, COLOR["Plaster"]))
+    for nm, loc, tgt, lens in DETAIL_VIEWS:
+        look(loc, tgt, lens)
+        shoot(nm, 96)
 
 if "exploded" in WANT:
     show(ALL)
@@ -341,11 +372,12 @@ if "types" in WANT:
         shoot(f"type_{g['type']}")
         o.location = BASE_LOC[rep]
 
-if "plates" in WANT or "calib" in WANT:
+if WANT & {"plates", "calib", "hollow"}:
     for o in PARTS.values():
         o.hide_render = True
 
-    def stl_scene(paths, name, direction, res, offs=None, margin=0.88):
+    def stl_scene(paths, name, direction, res, offs=None, margin=0.88, flip=False, lens=60):
+        """flip: upside down on the ground, to show the underside."""
         objs = []
         for i, p in enumerate(paths):
             bpy.ops.wm.stl_import(filepath=p)
@@ -355,12 +387,15 @@ if "plates" in WANT or "calib" in WANT:
             bpy.data.collections["Parts"].objects.link(ob)
             ob.data.materials.clear()
             ob.data.materials.append(M_FIL)
+            if flip:
+                ob.data.transform(Matrix.Rotation(math.pi, 4, "X"))
+                ob.data.transform(Matrix.Translation((0, 0, -min(v.co.z for v in ob.data.vertices))))
             if offs:
                 ob.location = offs[i]
             objs.append(ob)
         bpy.context.view_layer.update()
         PARTS.update({ob.name: ob for ob in objs})
-        fit(direction, [ob.name for ob in objs], lens=60, margin=margin, res=res)
+        fit(direction, [ob.name for ob in objs], lens=lens, margin=margin, res=res)
         shoot(name)
         for ob in objs:
             PARTS.pop(ob.name)
@@ -382,3 +417,15 @@ if "plates" in WANT or "calib" in WANT:
         fs = sorted(f for f in os.listdir(kdir) if f.endswith(".stl"))
         stl_scene([os.path.join(kdir, f) for f in fs], "calib", (-0.5, -1.0, 0.8), (1400, 800),
                   offs=[(i * 62, 0, 0) for i in range(len(fs))])
+    if "hollow" in WANT:
+        # the same parts of the full and of the light kit, upside down: original left, light right
+        orig = os.path.join(os.path.dirname(ROOT), "original", "stl")
+        for part, name, dx in (("1-01", "hollow_brick", 90), ("S-02", "hollow_roof", 125)):
+            stl_scene([os.path.join(orig, part + ".stl"), os.path.join(ROOT, "stl", part + ".stl")],
+                      name, (-0.35, -1.0, 1.1), (1600, 900), offs=[(0, 0, 0), (dx, 0, 0)], flip=True,
+                      margin=0.92)
+        tdir = os.path.join(ROOT, "test_bricks")
+        if not os.path.isdir(tdir):         # light_detail: the same test bricks as light
+            tdir = os.path.join(os.path.dirname(ROOT), "light", "test_bricks")
+        stl_scene([os.path.join(tdir, "test_bricks_plate.stl")], "test_bricks", (-0.5, -1.0, 0.9),
+                  (1400, 900), margin=0.92)

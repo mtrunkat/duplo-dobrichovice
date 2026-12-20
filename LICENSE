@@ -20,5 +20,6 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-This license applies to the source code (*.py). The models, STL files, renders,
-photos and the PDF manual are licensed under CC BY 4.0, see LICENSE-CC-BY-4.0.txt.
+This license applies to all files in this repository: the source code, the models,
+STL files, renders, photos and the PDF manuals. The bundled fonts keep their own
+licenses (see the license files next to them).

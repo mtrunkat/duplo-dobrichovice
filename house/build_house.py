@@ -65,11 +65,21 @@ REAL = SimpleNamespace(
     CAP_Z0=-0.03,          # bottom of the caps relative to the wall top (negative = sunk in)
     DORMER_OVH=(0.15, 0.12),  # dormer roof overhang at the front and sides
     WINDOW_LAYOUT=None,    # function ctx -> list of windows; None = real-life layout
+    # richer facade (variant light_detail): profiled cornices and window trims, glazing bars,
+    # brick quoins and a brick course on the plinth, rounder stones, roof tiles with ridge and hip
+    # caps, gutters, downpipes, a corbelled brick chimney
+    DETAIL=False,
+    TILE=(0.42, 0.045, 0.32, 0.04, 0.03),  # course along the slope, course step, tile width,
+                                           # joint width and depth
+    STONE_DETAIL=(0.36, 0.045, 0.05),      # stone size, joint, projection
 )
 
 # rectangles of windows and lettering on the facades (used later when splitting into parts,
 # so that seams do not cut through windows)
 FEATURES = []
+# openings cut into the walls (face, u0, u1, z0, z1), including the surround; used to keep the
+# wall solid around them when a part is hollowed out
+OPENINGS = []
 
 
 # ---------------------------------------------------------------- helper classes
@@ -118,10 +128,21 @@ class MB:
 
     def loft(self, rings, mat=0):
         """Solid lofted through horizontal rings [(polygon, z), ...] with equal vertex counts."""
-        n = len(rings[0][0])
+        self.loft_pts([[(x, y, z) for x, y in poly] for poly, z in rings], mat)
+
+    def lloft(self, face, rings, mat=0):
+        """Solid lofted through polygons in the wall plane [(poly_uz, d), ...] (equal vertex counts)."""
+        self.loft_pts([[face.pt(u, z, d) for u, z in poly] for poly, d in rings], mat)
+
+    def xprism(self, face, prof_dz, u0, u1, mat=0):
+        """Profile [(d, z), ...] across the wall, extruded along it from u0 to u1 (cornices, sills)."""
+        self.prism([face.pt(u0, z, d) for d, z in prof_dz], [face.pt(u1, z, d) for d, z in prof_dz], mat)
+
+    def loft_pts(self, rings, mat=0):
+        n = len(rings[0])
         o = len(self.verts)
-        for poly, z in rings:
-            self.verts += [(x, y, z) for x, y in poly]
+        for ring in rings:
+            self.verts += list(ring)
         self.faces.append([o + i for i in range(n)][::-1])
         self.faces.append([o + (len(rings) - 1) * n + i for i in range(n)])
         for r in range(len(rings) - 1):
@@ -300,15 +321,20 @@ def polygon_area(poly):
     return 0.5 * sum(p[0] * q[1] - q[0] * p[1] for p, q in zip(poly, poly[1:] + poly[:1]))
 
 
-def stones(mb, face, length, z0, z1, n_mats, size, gap, depth):
-    """Irregular (Voronoi) stones on a wall segment."""
-    cols = max(1, round(length / size))
+def stones(mb, face, length, z0, z1, n_mats, size, gap, depth, u0=0.0, u1=None, pillow=False):
+    """Irregular (Voronoi) stones on a wall segment (between u0 and u1 along it).
+    pillow=True: rounder stones, a 45° bevel and then a flatter face (variant light_detail)."""
+    u1 = length if u1 is None else u1
+    span = u1 - u0
+    if span < size * 0.5:
+        return
+    cols = max(1, round(span / size))
     rows = max(1, round((z1 - z0) / (size * 0.8)))
-    cw, rh = length / cols, (z1 - z0) / rows
-    pts = [((i + 0.5 + random.uniform(-0.35, 0.35)) * cw,
+    cw, rh = span / cols, (z1 - z0) / rows
+    pts = [(u0 + (i + 0.5 + random.uniform(-0.35, 0.35)) * cw,
             z0 + (j + 0.5 + random.uniform(-0.3, 0.3)) * rh)
            for i in range(cols) for j in range(rows)]
-    rect = [(0, z0), (length, z0), (length, z1), (0, z1)]
+    rect = [(u0, z0), (u1, z0), (u1, z1), (u0, z1)]
     for p in pts:
         cell = rect
         for q in pts:
@@ -321,7 +347,7 @@ def stones(mb, face, length, z0, z1, n_mats, size, gap, depth):
             if len(cell) < 3:
                 break
         # keep clear of the segment ends so stones do not stick out past the corner
-        for a, b, c in ((-1, 0, -gap / 2), (1, 0, length - gap / 2),
+        for a, b, c in ((-1, 0, -(u0 + gap / 2)), (1, 0, u1 - gap / 2),
                         (0, -1, -(z0 + gap / 2)), (0, 1, z1 - gap / 2)):
             if len(cell) >= 3:
                 cell = clip(cell, a, b, c)
@@ -329,7 +355,7 @@ def stones(mb, face, length, z0, z1, n_mats, size, gap, depth):
             # the stone starts 2 cm inside the wall so it merges with it (touching faces would leave
             # a separate shell); the front is smaller by the depth, so the sides are bevelled
             # at 45 degrees (prints without overhangs)
-            dep = depth * random.uniform(0.7, 1.2)
+            dep = depth * random.uniform(0.7, 1.2) if not pillow else depth * random.uniform(0.75, 1.3)
             cell = clean_convex(cell)
             if cell is None:
                 continue
@@ -338,12 +364,45 @@ def stones(mb, face, length, z0, z1, n_mats, size, gap, depth):
             cu = sum(p[0] for p in cell) / len(cell)
             cz = sum(p[1] for p in cell) / len(cell)
             r_min = min(edge_distance((cu, cz), a, b) for a, b in zip(cell, cell[1:] + cell[:1]))
+            if pillow:
+                # base -> 45° bevel (inset >= its rise) -> a flatter, slightly domed front;
+                # a small stone stands out less, so that its front keeps a fifth of its size
+                dep = min(dep, (0.8 * r_min - 0.0212) / 1.239)
+                if dep < 0.02:
+                    continue
+                e1 = (0.65 * dep + 0.02) * 1.06
+                e2 = e1 + 0.55 * dep
+                k1, k2 = 1 - e1 / r_min, 1 - e2 / r_min
+                ring = lambda k: [(cu + (u - cu) * k, cz + (z - cz) * k) for u, z in cell]
+                mb.lloft(face, [(cell, -0.02), (ring(k1), 0.65 * dep), (ring(k2), dep)],
+                         random.randrange(n_mats))
+                continue
             k = 1 - (dep + 0.02) / r_min        # include the embedded part so the side is >= 45 degrees
             if k < 0.35:
                 continue
             front = [(cu + (u - cu) * k, cz + (z - cz) * k) for u, z in cell]
             mb.prism([face.pt(u, z, -0.02) for u, z in cell],
                      [face.pt(u, z, dep) for u, z in front], random.randrange(n_mats))
+
+
+def bevel_block(mb, face, u0, u1, z0, z1, dep, mat=0, embed=0.02):
+    """Rectangular block (brick, quoin) standing dep out of the wall, all four sides bevelled at
+    45° or steeper, so it prints upright without an overhang."""
+    i = (dep + embed) * 1.05
+    if u1 - u0 < 2 * i + 0.01 or z1 - z0 < 2 * i + 0.01:
+        return
+    mb.lloft(face, [([(u0, z0), (u1, z0), (u1, z1), (u0, z1)], -embed),
+                    ([(u0 + i, z0 + i), (u1 - i, z0 + i), (u1 - i, z1 - i), (u0 + i, z1 - i)], dep)],
+             mat)
+
+
+# profiles across the wall, (d, z) with z measured from the bottom: every underside 45° or steeper
+SILL_PROF = [(-0.02, -0.12), (0.0, -0.12), (0.10, -0.02), (0.10, 0.0), (-0.02, 0.0)]       # top at 0
+CORNICE_PROF = [(-0.02, 0.0), (0.0, 0.0), (0.08, 0.08), (0.08, 0.10), (0.05, 0.13), (-0.02, 0.13)]
+
+
+def shifted(prof, z):
+    return [(d, z + zz) for d, zz in prof]
 
 
 # ---------------------------------------------------------------- windows
@@ -363,13 +422,15 @@ class Windows:
         mb.build(f"cut_{self.n}", [mat], self.only_colls[only] if only else self.cut_coll)
 
     def add(self, face, u, z, w, *, surround=True, head=False, transom=True, door=False,
-            through=False, depth=None, only=None, rail=0.0, recess=None):
+            through=False, depth=None, only=None, rail=0.0, recess=None, sill=True, grille=0,
+            planks=0, jambs=False, panels=False):
         """Window or door. through=True: opening through the whole wall and a full-depth frame
         (for parts printed flat or upright without floating transoms)."""
         z0, z1 = z
         h = w / 2
         D = self.D
         FEATURES.append((face, u - h - 0.2, u + h + 0.2, z0 - 0.15, z1 + 0.3))
+        OPENINGS.append((face, u - h, u + h, z0 + rail, z1))
         depth = depth or (D.THROUGH_DEPTH if through else (recess or D.RECESS))
         # rail = solid bottom frame rail: the opening starts higher (above the stud cavities)
         self._cutter(face, [(u - h, z0 + rail), (u + h, z0 + rail), (u + h, z1), (u - h, z1)],
@@ -391,7 +452,19 @@ class Windows:
         if transom and z1 - z0 > 1.0:
             zt = z0 + 0.68 * (z1 - z0)
             f.lbox(face, (u - h - k, u + h + k), (zt - b / 2, zt + b / 2), dh)
-        if surround:
+            if D.DETAIL and w > 0.9 and not door:
+                # glazing bars: the transom of each sash in two panes (as on the photographs)
+                bb = 0.06
+                for sg in (-1, 1):
+                    uc = u + sg * (b / 2 + h - b) / 2
+                    f.lbox(face, (uc - bb / 2, uc + bb / 2), (zt, z1 + k), d)
+        if D.DETAIL:
+            self._detail_leaf(face, u, h, z0 + rail, z1, depth, lip, grille, planks, panels)
+            if jambs:
+                self._jambs(face, u, h, z0, z1)
+        if surround and D.DETAIL:
+            self._detail_trims(face, u, h, z0, z1, door, head, sill)
+        elif surround:
             t, s = self.trims, D.SURROUND
             s_d = (-0.02, 0.045)      # sunk into the wall so they merge with it
             t.lbox(face, (u - h - s, u - h), (z0, z1), s_d)
@@ -408,8 +481,84 @@ class Windows:
         """Blind niche (recessed plaster) in a coupled window."""
         h = w / 2
         FEATURES.append((face, u - h - 0.1, u + h + 0.1, z[0], z[1]))
+        OPENINGS.append((face, u - h, u + h, z[0], z[1]))
         self._cutter(face, [(u - h, z[0]), (u + h, z[0]), (u + h, z[1]), (u - h, z[1])],
                      depth, self.m_wall)
+        if self.D.DETAIL:
+            # a raised frame round the blind panel (as between the coupled windows on the street)
+            t, fw = self.trims, 0.06
+            t.lbox(face, (u - h - fw, u - h), (z[0], z[1]), (-0.02, 0.035))
+            t.lbox(face, (u + h, u + h + fw), (z[0], z[1]), (-0.02, 0.035))
+            t.lbox(face, (u - h - fw, u + h + fw), (z[1], z[1] + fw), (-0.02, 0.035))
+
+    # ---- variant light_detail
+    def sill(self, face, u0, u1, z0):
+        """Window sill: top at z0, 45° underside (prints upright as well as lying down)."""
+        self.trims.xprism(face, shifted(SILL_PROF, z0), u0, u1)
+
+    def cornice(self, face, u0, u1, zb):
+        """Window head cornice from zb up (0.13 tall), 45° underside."""
+        self.trims.xprism(face, shifted(CORNICE_PROF, zb), u0, u1)
+
+    def frieze(self, face, u0, u1, z0, z1, proj=0.035):
+        self.trims.lbox(face, (u0, u1), (z0, z1), (-0.02, proj))
+
+    def _detail_trims(self, face, u, h, z0, z1, door, head, sill):
+        """Surround in two steps (a flat band and a bead round the opening), a sill with a 45°
+        underside, and over the main windows a frieze with a head cornice."""
+        t, s, bead = self.trims, self.D.SURROUND, 0.035
+        # (pieces only touch, they do not overlap: no coplanar faces inside one another)
+        t.lbox(face, (u - h - s, u - h - bead), (z0, z1 + bead), (-0.02, 0.035))
+        t.lbox(face, (u + h + bead, u + h + s), (z0, z1 + bead), (-0.02, 0.035))
+        t.lbox(face, (u - h - s, u + h + s), (z1 + bead, z1 + s), (-0.02, 0.035))
+        t.lbox(face, (u - h - bead, u - h), (z0, z1), (-0.02, 0.06))
+        t.lbox(face, (u + h, u + h + bead), (z0, z1), (-0.02, 0.06))
+        t.lbox(face, (u - h - bead, u + h + bead), (z1, z1 + bead), (-0.02, 0.06))
+        if not door and sill:
+            e = self.D.SILL_EXT + 0.03
+            self.sill(face, u - h - e, u + h + e, z0)
+        if head:
+            zf = z1 + s
+            self.frieze(face, u - h - s, u + h + s, zf, zf + 0.08)
+            self.cornice(face, u - h - s - 0.07, u + h + s + 0.07, zf + 0.08)
+
+    def _detail_leaf(self, face, u, h, z0, z1, depth, lip, grille, planks, panels):
+        """Grille bars in an opening, planks on a cellar door, raised panels on a door leaf."""
+        f, b = self.frames, self.D.FRAME_BAR
+        if grille:
+            bw = 0.05
+            for i in range(grille):
+                uc = u - h + b + (i + 1) * (2 * h - 2 * b) / (grille + 1)
+                f.lbox(face, (uc - bw / 2, uc + bw / 2), (z0 - 0.01, z1 + 0.01), (-depth, -lip))
+        if planks:
+            # vertical boards 0.025 proud of the leaf with 0.035 gaps between them
+            gap = 0.035
+            w = (2 * h - 2 * b - (planks - 1) * gap) / planks
+            for i in range(planks):
+                a = u - h + b + i * (w + gap)
+                f.lbox(face, (a, a + w), (z0 + b - 0.01, z1 - b + 0.01), (-depth - 0.01, -depth + 0.025))
+        if panels:
+            # two columns of raised panels (three rows) on a door leaf
+            cols, rows, m = 2, 3, 0.05
+            iu0, iu1, iz0, iz1 = u - h + b + m, u + h - b - m, z0 + b + m, z1 - b - m
+            pw = (iu1 - iu0 - (cols - 1) * m) / cols
+            ph = (iz1 - iz0 - (rows - 1) * m) / rows
+            for i in range(cols):
+                for j in range(rows):
+                    a, c = iu0 + i * (pw + m), iz0 + j * (ph + m)
+                    f.lbox(face, (a, a + pw), (c, c + ph), (-depth - 0.01, -depth + 0.03))
+
+    def _jambs(self, face, u, h, z0, z1):
+        """Brick jambs and a brick lintel round a cellar door (as on the garden photograph)."""
+        t, rows, jg = self.trims, 4, 0.03
+        rh = (z1 - z0 + 0.06 - (rows - 1) * jg) / rows
+        for r in range(rows):
+            za = z0 - 0.06 + r * (rh + jg)
+            for sg in (-1, 1):
+                L = 0.26 if (r + (sg > 0)) % 2 == 0 else 0.17
+                a, c = (u - h - L, u - h - 0.005) if sg < 0 else (u + h + 0.005, u + h + L)
+                bevel_block(t, face, a, c, za, za + rh, 0.035)
+        bevel_block(t, face, u - h - 0.17, u + h + 0.17, z1 + jg, z1 + jg + 0.1, 0.035)
 
     def lunette(self, face, u, zb, r):
         """Semicircular lunette window."""
@@ -448,6 +597,170 @@ def hip_roof_y(mb, x, y, ze, pitch):
         mb.faces.append([o + i for i in f])
         mb.fmat.append(0)
     return ze + R, (y[0] + a, y[1] - a)
+
+
+def convex_hull(pts):
+    pts = sorted(set(pts))
+    if len(pts) < 3:
+        return pts
+    cr = lambda o, a, b: (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+    lo, hi = [], []
+    for p in pts:
+        while len(lo) >= 2 and cr(lo[-2], lo[-1], p) <= 0:
+            lo.pop()
+        lo.append(p)
+    for p in reversed(pts):
+        while len(hi) >= 2 and cr(hi[-2], hi[-1], p) <= 0:
+            hi.pop()
+        hi.append(p)
+    return lo[:-1] + hi[:-1]
+
+
+def clip_convex(poly, conv):
+    """Clip a convex polygon by a convex CCW polygon."""
+    for a, b in zip(conv, conv[1:] + conv[:1]):
+        nx, ny = _normal(a, b)
+        poly = clip(poly, nx, ny, nx * a[0] + ny * a[1])
+        if len(poly) < 3:
+            return []
+    return poly
+
+
+def open_edges(ob):
+    """Number of edges of a mesh object that do not join exactly two faces."""
+    bm = bmesh.new()
+    bm.from_mesh(ob.data)
+    n = sum(1 for e in bm.edges if len(e.link_faces) != 2)
+    bm.free()
+    return n
+
+
+def roof_tiles(ob, D, coll, caps):
+    """Clay tiles on every slope of a roof object (variant light_detail).
+
+    Courses run parallel to the eave; each one drops D.TILE[1] towards its upper end, where the
+    next course stands up again with a vertical riser (no overhang when printed upright). The
+    tiles of a course are separated by joints (vertical-sided grooves, staggered by half a tile,
+    open at the lower end of the tile and stopping 15 mm short of the next riser).
+    The wedges are cut in two booleans (even and odd courses, so no two cutters share a face), the
+    joints in one boolean per slope. Near ridges and hips the cuts stop 12 mm short; the caps (added to
+    `caps`: a band 0.2 wide, 0.06 above the edge) cover that strip."""
+    course, step, tile_w, gw, gd = D.TILE
+    eps = 0.002
+    me = ob.data
+    V = [v.co.copy() for v in me.vertices]
+    slopes = [(list(p.vertices), p.normal.copy()) for p in me.polygons if 0.2 < p.normal.z < 0.985]
+    owner = {}
+    for k, (vs, n) in enumerate(slopes):
+        for a, b in zip(vs, vs[1:] + vs[:1]):
+            owner.setdefault(frozenset((a, b)), []).append(k)
+    shared = {e for e, ks in owner.items() if len(ks) == 2}
+    hull = convex_hull([(v.x, v.y) for v in V])
+    hull_in = offset_poly(hull, -0.005)     # caps end just inside the roof's outline (no coplanar ends)
+    zmin = min(v.z for v in V)
+    cut = [MB(), MB()]
+    joints = []
+    for vs, n in slopes:
+        gx, gy = n.x / math.hypot(n.x, n.y), n.y / math.hypot(n.x, n.y)   # downslope
+        px, py = -gy, gx
+        p0 = V[vs[0]]
+        zat = lambda x, y, p0=p0, n=n: p0.z - (n.x * (x - p0.x) + n.y * (y - p0.y)) / n.z
+        smax = max(V[i].x * gx + V[i].y * gy for i in vs)
+        sof = lambda x, y, smax=smax, gx=gx, gy=gy: smax - (x * gx + y * gy)
+        tanp = math.hypot(n.x, n.y) / n.z
+        ch = course / math.sqrt(1 + tanp * tanp)            # course length in plan
+        ring = list(vs)
+        if polygon_area([(V[i].x, V[i].y) for i in ring]) < 0:
+            ring = ring[::-1]
+        def footprint(inset):
+            F = [(-1e3, -1e3), (1e3, -1e3), (1e3, 1e3), (-1e3, 1e3)]
+            for i in range(len(ring)):
+                a, b = V[ring[i]], V[ring[(i + 1) % len(ring)]]
+                nx, ny = _normal((a.x, a.y), (b.x, b.y))
+                off = -inset if frozenset((ring[i], ring[(i + 1) % len(ring)])) in shared else 0.05
+                F = clip(F, nx, ny, nx * a.x + ny * a.y + off)
+            return F
+        # odd courses stop 3 mm further from ridges and hips than even ones: a wedge reaches 4 mm
+        # back over the previous course, and their side walls must not lie in one plane
+        F, F_odd = footprint(0.012), footprint(0.015)
+        if len(F) < 3:
+            continue
+        top = max(sof(x, y) for x, y in F)
+        jm = MB()
+        joints.append(jm)
+        Fj = offset_poly(F_odd if polygon_area(F_odd) > 0 else F_odd[::-1], -0.006)   # joints stop short of
+        # the course cuts' edges, so no joint face lies in the plane of a cut face
+        for k in range(int(top / ch) + 1):
+            s0, s1 = k * ch, (k + 1) * ch
+            # the wedge starts 4 mm back, over the previous course (already cut deeper or about to
+            # be), so its bottom meets the roof plane nowhere and leaves no strip of it between courses
+            P = clip(clip(F_odd if k % 2 else F, gx, gy, smax - s0 + 0.004), -gx, -gy, -(smax - s1))
+            if len(P) < 3 or abs(polygon_area(P)) < 1e-4:
+                continue
+            drop = lambda x, y, s0=s0: step * (sof(x, y) - s0) / ch
+            cut[k % 2].prism([(x, y, zat(x, y) - eps - drop(x, y)) for x, y in P],
+                             [(x, y, zat(x, y) + 0.1) for x, y in P])
+            # joints between the tiles of this course
+            off_t = (k % 2) * tile_w / 2
+            ts = [x * px + y * py for x, y in P]
+            for j in range(math.floor((min(ts) - off_t) / tile_w), math.ceil((max(ts) - off_t) / tile_w) + 1):
+                tc = off_t + j * tile_w
+                # the joint runs through the riser at the lower end of the tile (back there it is
+                # in the air above the previous course) and stops 15 mm short of the next riser
+                st = [(s0 - 0.01, tc - gw / 2), (s1 - 0.015, tc - gw / 2), (s1 - 0.015, tc + gw / 2),
+                      (s0 - 0.01, tc + gw / 2)]
+                Q = [((smax - ss) * gx + tt * px, (smax - ss) * gy + tt * py) for ss, tt in st]
+                if polygon_area(Q) < 0:
+                    Q = Q[::-1]
+                Q = clip_convex(Q, Fj)
+                if len(Q) < 3 or abs(polygon_area(Q)) < gw * 0.1 or \
+                        abs(polygon_area(Q)) / sum(math.dist(a, b) for a, b in zip(Q, Q[1:] + Q[:1])) < 0.008:
+                    continue                  # no slivers at the hips
+                jm.prism([(x, y, zat(x, y) - drop(x, y) - gd) for x, y in Q],
+                             [(x, y, zat(x, y) + 0.1) for x, y in Q])
+    for mb in cut:
+        if mb.verts:
+            o = mb.build("tile_cut", [], coll)
+            apply_boolean(ob, "DIFFERENCE", o)
+            bpy.data.objects.remove(o)
+    for mb in joints:
+        # joints one slope at a time; where the exact solver leaves open edges (it does on one
+        # slope of the tower), the same cut is tried again shifted by a fraction of a millimetre
+        if not mb.verts:
+            continue
+        o = mb.build("tile_cut", [], coll)
+        for dz in (0.0, 0.0013, -0.0011, 0.0027, 0.0041):
+            o.location.z = dz
+            old = ob.data.copy()
+            apply_boolean(ob, "DIFFERENCE", o)
+            if open_edges(ob) == 0:
+                bpy.data.meshes.remove(old)
+                break
+            bad, ob.data = ob.data, old
+            bpy.data.meshes.remove(bad)
+        else:
+            raise RuntimeError(f"roof_tiles: joints on {ob.name} leave open edges")
+        bpy.data.objects.remove(o)
+    # ridge and hip caps
+    aw, hc = 0.1, 0.06
+    for e in shared:
+        a, b = (V[i] for i in e)
+        ex, ey = b.x - a.x, b.y - a.y
+        L = math.hypot(ex, ey)
+        if L < 1e-6:
+            continue
+        ux, uy = ex / L, ey / L
+        qx, qy = -uy * aw, ux * aw
+        band = [(a.x - qx, a.y - qy), (b.x - qx, b.y - qy), (b.x + qx, b.y + qy), (a.x + qx, a.y + qy)]
+        if polygon_area(band) < 0:
+            band = band[::-1]
+        band = clip_convex(band, hull_in)
+        if len(band) < 3:
+            continue
+        zt = lambda x, y: a.z + hc + (b.z - a.z) * ((x - a.x) * ux + (y - a.y) * uy) / L
+        caps.prism([(x, y, max(zt(x, y) - hc - aw * 1.4 - 0.03, zmin + 0.003)) for x, y in band],
+                   [(x, y, zt(x, y)) for x, y in band])
+    return zmin
 
 
 # ---------------------------------------------------------------- window layout
@@ -523,6 +836,7 @@ def build(D=REAL):
     """Build the house into the "House" collection (the previous scene is discarded)."""
     random.seed(7)
     FEATURES.clear()
+    OPENINGS.clear()
     bpy.ops.wm.read_factory_settings(use_empty=True)
     scene = bpy.context.scene
     house = bpy.data.collections.new("House")
@@ -573,8 +887,10 @@ def build(D=REAL):
     ym = (ys_r + yn_r) / 2
     tan_side = (D.LW_RIDGE - D.LW_EAVE) / (ym - ys_r)
     wk = (D.LW_RIDGE - D.LW_KNEE) / tan_side
+    # (with tiles the gable top stays below the deepest tile joint)
+    gk = D.LW_KNEE - ((D.TILE[1] + D.TILE[4] + 0.01) * 1.25 if D.DETAIL else 0.0)
     gable_pts = lambda x: [(x, LW_Y[0], D.LW_EAVE - 0.01), (x, LW_Y[1], D.LW_EAVE - 0.01),
-                           (x, ym + wk, D.LW_KNEE), (x, ym - wk, D.LW_KNEE)]
+                           (x, ym + wk, gk), (x, ym - wk, gk)]
     gable = obj("Gable_west", m_wall, house, lambda mb: mb.prism(gable_pts(0), gable_pts(0.8)))
     walls = [lw, tw, porch, bay, gable]
 
@@ -584,7 +900,56 @@ def build(D=REAL):
         mb.loft([(offset_poly(poly, -0.02), z0), (offset_poly(poly, d), z0 + d + 0.02),
                  (offset_poly(poly, d), z1)])
 
+    def cornices_detail(mb):
+        """Profiled cornices (variant light_detail); every underside 45° or steeper."""
+        P0 = D.PLINTH
+        lp = lambda poly, prof: mb.loft([(offset_poly(poly, d), z) for d, z in prof])
+        for poly in (lw_poly, tw_poly, BAY):
+            # brick course on edge on top of the stone plinth (joints cut below), bevelled top
+            lp(poly, [(0.075, P0), (0.075, P0 + 0.12), (0.035, P0 + 0.16)])
+        b0, b1 = D.BAND1
+        for poly in (lw_poly, tw_poly):
+            lp(poly, [(0.065, b0), (0.065, b0 + 0.075), (0.03, b1)])
+        b0, b1 = D.BAND2
+        lp(tw_poly, [(-0.02, b0 - 0.06), (0.04, b0), (0.04, b0 + 0.04), (0.075, b0 + 0.075),
+                     (0.075, b1)])
+        e = D.LW_EAVE
+        lp(lw_poly, [(-0.02, e - 0.25), (0.035, e - 0.195), (0.035, e - 0.14), (0.085, e - 0.09),
+                     (0.085, e - 0.04), (0.11, e - 0.015), (0.11, e)])
+        t = D.TW_EAVE
+        # a frieze band under the tower eave (the upper windows reach up to it) and a deep cornice
+        lp(tw_poly, [(-0.02, t - 0.33), (0.03, t - 0.28), (0.03, t - 0.2), (0.075, t - 0.155),
+                     (0.075, t - 0.10), (0.13, t - 0.045), (0.13, t)])
+        ct = D.CAP_T - D.CAP_Z0
+        for poly, H in ((porch_poly, D.PORCH_H), (BAY, D.BAY_H)):
+            z0 = H + D.CAP_Z0
+            lp(poly, [(0.05, z0), (0.11, z0 + 0.15 * ct), (0.11, z0 + 0.45 * ct),
+                      (0.15, z0 + 0.55 * ct), (0.15, z0 + 0.85 * ct), (0.11, z0 + ct)])
+        # bay: a sill band under its windows and a band over them
+        g0, g1 = D.GF
+        lp(BAY, [(-0.02, g0 - 0.14), (0.06, g0 - 0.06), (0.06, g0)])
+        lp(BAY, [(-0.02, g1 + 0.03), (0.05, g1 + 0.10), (0.05, g1 + 0.16)])
+
+    def plinth_joints(mb):
+        """Joints of the brick course on the plinth: slots 0.035 wide, 0.03 deep, every 0.15 m,
+        with a 45° ceiling."""
+        P0 = D.PLINTH
+        prof = [(-0.03, P0 - 0.01), (0.05, P0 - 0.01), (0.05, P0 + 0.20), (-0.03, P0 + 0.12)]
+        for poly, skip in ((lw_poly, 3), (tw_poly, None), (BAY, 3)):
+            op = offset_poly(poly, 0.075)
+            for i in range(len(op)):
+                if i == skip:
+                    continue            # the edge inside the tower
+                face, ln = Face.seg(op[i], op[(i + 1) % len(op)])
+                n = int((ln - 0.16) / 0.15)
+                for k in range(n):
+                    uc = (ln - (n - 1) * 0.15) / 2 + k * 0.15
+                    mb.xprism(face, prof, uc - 0.0175, uc + 0.0175)
+
     def cornices(mb):
+        if D.DETAIL:
+            cornices_detail(mb)
+            return
         # plinth cap and lower string course start at the bottom of the layer (on the build plate)
         for poly in (lw_poly, tw_poly, BAY):
             mb.vprism(offset_poly(poly, 0.07), D.PLINTH, D.PLINTH + 0.12)
@@ -595,7 +960,11 @@ def build(D=REAL):
         chamfered(mb, tw_poly, 0.10, D.TW_EAVE - 0.2, D.TW_EAVE)
         mb.vprism(offset_poly(porch_poly, 0.12), D.PORCH_H + D.CAP_Z0, D.PORCH_H + D.CAP_T)
         mb.vprism(offset_poly(BAY, 0.12), D.BAY_H + D.CAP_Z0, D.BAY_H + D.CAP_T)
-    obj("Cornices", m_trim, house, cornices)
+    cornice_ob = obj("Cornices", m_trim, house, cornices)
+    if D.DETAIL:
+        jo = obj("plinth_joints", m_trim, house, plinth_joints)
+        apply_boolean(cornice_ob, "DIFFERENCE", jo)
+        bpy.data.objects.remove(jo)
 
     # --- stone plinth (visible wall segments only)
     def plinth_stones(mb):
@@ -607,10 +976,52 @@ def build(D=REAL):
             ((NOTCH_X, LW_Y[0]), (PORCH_X[0], LW_Y[0])),
             (BAY[0], BAY[1]), (BAY[1], BAY[2]), (BAY[2], BAY[3]),
         ]
+        if D.DETAIL:
+            plinth_detail(mb, segs)
+            return
         for a, b in segs:
             face, ln = Face.seg(a, b)
             stones(mb, face, ln, 0.0, D.PLINTH - 0.03, len(m_stone), *D.STONE)
-    obj("Plinth_stones", m_stone, house, plinth_stones)
+
+    def plinth_detail(mb, segs):
+        """Smaller, rounder stones and brick quoins on the outer corners (variant light_detail)."""
+        size, gap, depth = D.STONE_DETAIL
+        zt = D.PLINTH - 0.03
+        rows, jg, LL, LS = 4, 0.045, 0.40, 0.24
+        rh = (zt - (rows - 1) * jg) / rows
+        brick = len(m_stone)
+        same = lambda p, q: math.dist(p, q) < 1e-6
+        axis = lambda a, b: abs(a[0] - b[0]) < 1e-9 or abs(a[1] - b[1]) < 1e-9
+        cross = lambda a, b, c, d: (b[0] - a[0]) * (d[1] - c[1]) - (b[1] - a[1]) * (d[0] - c[0])
+
+        def convex(a, b, at_start):
+            for c, d in segs:
+                if not (axis(a, b) and axis(c, d)):
+                    continue
+                if at_start and same(d, a) and cross(c, d, a, b) > 0:
+                    return True
+                if not at_start and same(c, b) and cross(a, b, c, d) > 0:
+                    return True
+            return False
+        for a, b in segs:
+            face, ln = Face.seg(a, b)
+            cs, ce = convex(a, b, True), convex(a, b, False)
+            stones(mb, face, ln, 0.0, zt, len(m_stone), size, gap, depth,
+                   u0=LL + gap if cs else 0.0, u1=ln - LL - gap if ce else ln, pillow=True)
+            for r in range(rows):
+                z0 = r * (rh + jg)
+                for at_start in (True, False):
+                    if not (cs if at_start else ce):
+                        continue
+                    # long and short blocks alternate, and opposite on the two faces of a corner
+                    long_ = (r % 2 == 0) == at_start
+                    L = LL if long_ else LS
+                    u0, u1 = (-0.04, L) if at_start else (ln - L, ln + 0.04)
+                    bevel_block(mb, face, u0, u1, z0, z0 + rh, 0.045, brick)
+                    if not long_:      # a small stone fills the rest of a short row
+                        f0, f1 = ((LS + jg, LL + gap) if at_start else (ln - LL - gap, ln - LS - jg))
+                        bevel_block(mb, face, f0, f1, z0, z0 + rh, 0.05, random.randrange(brick))
+    obj("Plinth_stones", m_stone + ([m_brick] if D.DETAIL else []), house, plinth_stones)
 
     # --- roofs
     mb = MB()
@@ -674,12 +1085,36 @@ def build(D=REAL):
     obj("Dormer_south_roof", m_roof, house, dormer_s_roof)
 
     # chimney on the wing ridge next to the tower
+    chim_x, chim_top = (TW_X[0] - 1.3, TW_X[0] - 0.7), D.LW_RIDGE + 1.1
+    chim_rect = [(chim_x[0], ym - 0.3), (chim_x[1], ym - 0.3), (chim_x[1], ym + 0.3), (chim_x[0], ym + 0.3)]
+
     def chimney(mb):
-        cx = (TW_X[0] - 1.3, TW_X[0] - 0.7)
+        cx = chim_x
+        if D.DETAIL:
+            # shaft, two corbelled courses with 45° undersides and a bevelled cap
+            zt = chim_top
+            mb.box(cx, (ym - 0.3, ym + 0.3), (D.LW_RIDGE - 1.1, zt - 0.25))
+            mb.loft([(offset_poly(chim_rect, d), z) for d, z in
+                     ((-0.01, zt - 0.27), (0.05, zt - 0.21), (0.05, zt - 0.12), (0.09, zt - 0.08),
+                      (0.09, zt + 0.08), (0.05, zt + 0.14))])
+            return
         mb.box(cx, (ym - 0.3, ym + 0.3), (D.LW_RIDGE - 1.1, D.LW_RIDGE + 1.1))
         mb.box((cx[0] - 0.07, cx[1] + 0.07), (ym - 0.37, ym + 0.37),
                (D.LW_RIDGE + 1.1, D.LW_RIDGE + 1.25))
-    obj("Chimney", m_brick, house, chimney)
+    chim = obj("Chimney", m_brick, house, chimney)
+    if D.DETAIL:
+        def chimney_courses(mb):
+            """V-shaped bed joints every 0.18 m (flanks 34° from vertical)."""
+            z = D.LW_RIDGE - 0.3
+            while z < chim_top - 0.36:
+                prof = [(0.02, z - 0.072), (-0.025, z), (0.02, z + 0.072)]
+                for i in range(4):
+                    face, ln = Face.seg(chim_rect[i], chim_rect[(i + 1) % 4])
+                    mb.xprism(face, prof, -0.05, ln + 0.05)
+                z += 0.18
+        co = obj("chimney_courses", m_brick, house, chimney_courses)
+        apply_boolean(chim, "DIFFERENCE", co, use_self=True)
+        bpy.data.objects.remove(co)
 
     # finials at the ends of the tower ridge
     def finials(mb):
@@ -696,6 +1131,59 @@ def build(D=REAL):
             mb.box((PORCH_X[0] - D.STAIR_STEP * (steps - i), PORCH_X[0]), D.STAIRS_Y,
                    (0, (i + 1) * D.PLINTH / steps))
     obj("Stairs", m_mortar, house, stairs)
+
+    if D.DETAIL:
+        # smooth copies of the main roofs (the kit hollows a roof below its tiles)
+        for ob in (roof_lw, roof_tw):
+            base = ob.copy()
+            base.data = ob.data.copy()
+            base.name = ob.name + "_base"
+            base.hide_render = True
+            house.objects.link(base)
+        caps = MB()
+        for name in ("Roof_wing", "Roof_tower", "Dormer_north_roof", "Dormer_south_roof",
+                     "Tower_dormer_south_roof", "Tower_dormer_north_roof"):
+            roof_tiles(bpy.data.objects[name], D, house, caps)
+        caps.build("Roof_caps", [m_roof], house)
+
+        def gutters(mb):
+            """Box gutters along the eaves: on the build plate, outer face bevelled at 45°."""
+            prof = [(-0.1, 0.0), (0.10, 0.0), (0.13, 0.03), (0.15, 0.07), (0.15, 0.11), (0.12, 0.13),
+                    (-0.1, 0.13)]
+            e = D.LW_EAVE
+            x0, x1 = LW_X[0] + 0.02, TW_X[0]
+            for y, s in ((ys_r, -1), (yn_r, 1)):
+                mb.prism([(x0, y + s * n, e + z) for n, z in prof], [(x1, y + s * n, e + z) for n, z in prof])
+            # tower: south, east and north eaves. The west eave hangs over the wing roof, and the
+            # kit cuts the tower roof half a stud west of the tower wall: a gutter there would end
+            # up as a loose rail on the wing roof part
+            e, xa, xb = D.TW_EAVE, TW_X[0] - 0.4, TW_X[1] + o + 0.15
+            ya, yb = TW_Y[0] - o, TW_Y[1] + o
+            mb.prism([(xa, ya - n, e + z) for n, z in prof], [(xb, ya - n, e + z) for n, z in prof])
+            mb.prism([(xa, yb + n, e + z) for n, z in prof], [(xb, yb + n, e + z) for n, z in prof])
+            mb.prism([(TW_X[1] + o + n, ya - 0.15, e + z) for n, z in prof],
+                     [(TW_X[1] + o + n, yb + 0.15, e + z) for n, z in prof])
+        obj("Gutters", m_metal, house, gutters)
+
+        def downpipes(mb):
+            """Downpipes on the tower corners and next to the tower on the street side, with
+            brackets (45° undersides) and a cast-iron shoe at the bottom."""
+            r, dc = 0.065, 0.045      # 0.02 into the wall: every piece of the pipe holds on
+            circ = lambda cx, cy, rr: [(cx + rr * math.cos(2 * math.pi * i / 16),
+                                         cy + rr * math.sin(2 * math.pi * i / 16)) for i in range(16)]
+            for face, u, ztop in ((Face.y(TW_Y[1], 1), TW_X[1] - 0.2, D.TW_EAVE - 0.3),
+                                  (Face.y(TW_Y[0], -1), TW_X[1] - 0.2, D.TW_EAVE - 0.3),
+                                  (Face.y(LW_Y[1], 1), TW_X[0] - 0.2, D.LW_EAVE - 0.22)):
+                cx, cy, _ = face.pt(u, 0, dc)
+                mb.cylinder(cx, cy, r, 0.0, ztop, seg=16)
+                mb.loft([(circ(cx, cy, r + 0.02), 0.0), (circ(cx, cy, r + 0.02), 0.22),
+                         (circ(cx, cy, r - 0.01), 0.25)])
+                zb = 1.5
+                while zb < ztop - 0.2:
+                    mb.loft([(circ(cx, cy, r - 0.01), zb - 0.04), (circ(cx, cy, r + 0.02), zb - 0.01),
+                             (circ(cx, cy, r + 0.02), zb + 0.03), (circ(cx, cy, r - 0.01), zb + 0.06)])
+                    zb += 1.0
+        obj("Downpipes", m_metal, house, downpipes)
 
     # --- windows (layout from D.WINDOW_LAYOUT, otherwise the real-life one)
     ctx = dict(
@@ -717,13 +1205,17 @@ def build(D=REAL):
             win.add(face, u, z, w, **kw)
         elif kind == "niche":
             win.niche(*args)
+        elif kind in ("sill", "cornice", "frieze"):     # trims shared by a group of windows
+            getattr(win, kind)(*args)
         else:
             win.lunette(*args)
 
     win.frames.build("Window_frames", [m_frame], house)
     win.trims.build("Window_trims", [m_trim], house)
 
-    for ob in walls + [dn, ds, roof_tw, roof_lw] + tw_dormers:
+    # (the smooth copies of the roofs too: the kit clips the hollow roof's stud tubes by them)
+    bases = [bpy.data.objects[n] for n in ("Roof_wing_base", "Roof_tower_base") if n in bpy.data.objects]
+    for ob in walls + [dn, ds, roof_tw, roof_lw] + tw_dormers + bases:
         apply_boolean(ob, "DIFFERENCE", collection=cut)
     if cut_bay.objects:
         apply_boolean(bay, "DIFFERENCE", collection=cut_bay)

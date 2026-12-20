@@ -6,10 +6,15 @@ the same. Parts are nested by their real footprint (0.5 mm raster), not by bound
 L-shaped bricks interlock. Many orderings are tried and the layout with the fewest plates wins.
 
     pip install numpy
-    python3 kit/nest_plates.py kit            # output to kit/plates_dense/
+    python3 kit/nest_plates.py variants/original     # output to variants/original/plates_dense/
 
 Options: --plate 240 (plate side, mm), --gap 4 (min. gap between parts, mm),
 --tries 400 (number of attempts), --seed 1.
+
+    python3 kit/nest_plates.py variants/light --like variants/original
+
+--like ROOT takes the layout of ROOT/plates_dense/ over (the same parts on the same plates, in the same
+place) instead of searching for one: the light kit then prints from the same plates as the full one.
 """
 import argparse
 import math
@@ -257,15 +262,77 @@ def svg_plate(path, plate, res, mm, title):
         f.write("\n".join(out))
 
 
+def shells(tris):
+    """Split a plate into its parts: connected groups of triangles (shared vertices), in the order
+    in which they first appear in the file."""
+    key = np.round(tris.reshape(-1, 3), 4)
+    _, vid = np.unique(key, axis=0, return_inverse=True)
+    vid = vid.reshape(-1, 3)
+    parent = np.arange(vid.max() + 1)
+
+    def find(a):
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+    for a, b, c in vid:
+        ra, rb, rc = find(a), find(b), find(c)
+        parent[rb] = ra
+        parent[find(rc)] = ra
+    root = np.array([find(v) for v in vid[:, 0]])
+    order = list(dict.fromkeys(root.tolist()))
+    return [tris[root == r] for r in order]
+
+
+def layout_like(root, parts, n, g):
+    """The plates of root/plates_dense/ rebuilt with these parts: the plate STLs hold the parts
+    of contents.txt in that order, each rotated by k·90° and shifted. k is found by the
+    footprint, so a part whose triangulation changed since is still recognised."""
+    masks = dict(parts)
+    plates = []
+    pdir = os.path.join(root, "plates_dense")
+    for line in open(os.path.join(pdir, "contents.txt"), encoding="utf-8"):
+        if line.startswith("#") or not line.strip():
+            continue
+        name, ids = line.split(" (")[0], line.split(": ", 1)[1].strip().split(", ")
+        blocks = shells(read_stl(os.path.join(pdir, name)))
+        if len(blocks) != len(ids):
+            sys.exit(f"{name}: {len(blocks)} shells for {len(ids)} parts")
+        p = Plate(n, g)
+        def verts(t):
+            return set(map(tuple, np.round(t.reshape(-1, 3) / 0.05).astype(int).tolist()))
+        for uid, blk in zip(ids, blocks):
+            off = blk[..., :2].min(axis=(0, 1))
+            src = read_stl(os.path.join(root, "stl", uid + ".stl"))
+            vb = verts(blk - [*off, 0])
+            best = None
+            for k in range(4):
+                # share of the vertices in the same place (a part re-triangulated since the
+                # plates were made keeps most of its vertices)
+                va = verts(rot_z(src, k))
+                score = len(va & vb) / max(len(va), len(vb))
+                if best is None or score > best[0]:
+                    best = score, k
+            if best[0] < 0.8:
+                sys.exit(f"{name}: {uid} not found in the layout of {root}")
+            x, y = (int(round(v / RES)) for v in off)
+            if abs(x * RES - off[0]) > 0.01 or abs(y * RES - off[1]) > 0.01:
+                sys.exit(f"{name}: {uid} is not on the {RES} mm raster")
+            p.place(uid, best[1], masks[uid][best[1]], y, x)
+        plates.append(p)
+    return plates
+
+
 # ---------------------------------------------------------------- main
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("root", nargs="?", default="kit")
+    ap.add_argument("root", nargs="?", default=os.path.join("variants", "original"))
     ap.add_argument("--plate", type=float, default=240.0)
     ap.add_argument("--gap", type=float, default=4.0)
     ap.add_argument("--tries", type=int, default=400)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--out", default="plates_dense")
+    ap.add_argument("--like", help="take the plate layout of this variant over")
     a = ap.parse_args()
 
     n = int(round(a.plate / RES))
@@ -287,7 +354,9 @@ def main():
     rng = random.Random(a.seed)
     base = sorted(range(len(parts)), key=lambda i: -parts[i][1][0].sum())
     best, best_q = None, None
-    for t in range(a.tries):
+    if a.like:
+        best = layout_like(a.like, parts, n, g)
+    for t in range(0 if a.like else a.tries):
         if t == 0:
             order, wy = base, 1000
         else:

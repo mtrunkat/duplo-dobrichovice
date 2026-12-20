@@ -1,7 +1,7 @@
 """Independent check of the exported STL files (no Blender needed): closed mesh, volume,
 placement on the bed, size and a filament estimate.
 
-    python3 kit/check_stl.py kit
+    python3 kit/check_stl.py variants/original
 """
 import os
 import struct
@@ -94,4 +94,4 @@ def main(root):
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1] if len(sys.argv) > 1 else "kit"))
+    sys.exit(main(sys.argv[1] if len(sys.argv) > 1 else os.path.join("variants", "original")))

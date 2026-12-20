@@ -3,10 +3,10 @@
 Bricks are grouped by their stud layout (read from stl/; rotation does not matter, a mirror
 shape is a different type). Other parts (windows, doors, roofs…) by kind and size.
 
-    python3 kit/catalog.py kit                       # 1) groups -> kit/catalog/types.json
+    python3 kit/catalog.py variants/original         # 1) groups -> variants/original/catalog/types.json
     docker run --rm -v "$PWD":/w -w /w blender-local \\
-        blender -b -P kit/catalog.py -- kit          # 2) type pictures (Blender)
-    python3 kit/catalog.py kit                       # 3) again: composes catalog.png and catalog.md
+        blender -b -P kit/catalog.py -- variants/original    # 2) type pictures (Blender)
+    python3 kit/catalog.py variants/original         # 3) again: composes catalog.png and catalog.md
 
 Steps 1 and 3 need numpy and Pillow (pip install numpy pillow).
 """
@@ -232,7 +232,7 @@ def render(root):
 def compose(root, data):
     from PIL import Image, ImageDraw, ImageFont
     kdir = os.path.join(root, "catalog")
-    fdir = os.path.join(kdir, "font")
+    fdir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "font")
     F = lambda s, b=False: ImageFont.truetype(os.path.join(fdir, "DejaVuSans-Bold.ttf" if b else "DejaVuSans.ttf"), s)
     CW, CH = 1180, 430
     cols = 2
@@ -344,9 +344,9 @@ def compose(root, data):
 def main():
     if IN_BLENDER:
         argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
-        render(argv[0] if argv else "kit")
+        render(argv[0] if argv else os.path.join("variants", "original"))
         return
-    root = sys.argv[1] if len(sys.argv) > 1 else "kit"
+    root = sys.argv[1] if len(sys.argv) > 1 else os.path.join("variants", "original")
     kdir = os.path.join(root, "catalog")
     os.makedirs(kdir, exist_ok=True)
     data = groups(root)

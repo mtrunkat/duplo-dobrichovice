@@ -1,7 +1,12 @@
 """Villa Blaženka as a LEGO Duplo compatible building kit.
 
 Run (from the repository root):
-    docker run --rm -v "$PWD":/w -w /w blender-local blender -b -P kit/build_kit.py -- kit
+    docker run --rm -v "$PWD":/w -w /w blender-local \
+        blender -b -P kit/build_kit.py -- variants/original          # the full kit
+    docker run --rm -v "$PWD":/w -w /w blender-local \
+        blender -b -P kit/build_kit.py -- variants/light light       # the same kit, hollow parts
+    docker run --rm -v "$PWD":/w -w /w blender-local \
+        blender -b -P kit/build_kit.py -- variants/light_detail light_detail   # hollow, richer facade
 
 The approach is described in docs/DESIGN.md. The model is rebuilt by house/build_house.py
 with dimensions aligned to the Duplo grid, scaled to millimetres (1 m = 19.2 mm)
@@ -24,7 +29,9 @@ from mathutils.bvhtree import BVHTree
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "house"))
 import build_house as bh  # noqa: E402
 
-OUT = os.path.abspath(sys.argv[sys.argv.index("--") + 1] if "--" in sys.argv else "kit")
+ARGS = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
+OUT = os.path.abspath(ARGS[0] if ARGS else os.path.join("variants", "original"))
+VARIANT = ARGS[1] if len(ARGS) > 1 else "full"
 
 # ---------------------------------------------------------------- Duplo specification (mm)
 PITCH = 16.0          # stud pitch
@@ -42,6 +49,7 @@ LABEL_SIZE = 6.5
 LABEL_DEPTH = 0.5
 EPS = 0.01            # offset of cuts from layer boundaries (model faces lie exactly on them)
 BED = 250.0           # print bed (mm)
+BRIDGE_MAX = 20.0     # longest bridge accepted in hollow parts (mm)
 
 MM = BRICK            # mm per 1 m of reality (scale 1 : 52.08)
 P = PITCH / MM        # 1 stud in model metres (0.833 m)
@@ -119,6 +127,38 @@ NO_STUD = {(13, 2), (13, 5),
            (3, -1)}           # low end of the stairs (a 3.8 mm step is shallower than the 5 mm socket)
 
 
+STAIRS_CELLS = [(3, -1), (4, -1)]
+CELLAR = (G(6), 0.08)        # cellar door in the porch: position along the facade, recess depth
+DOOR_TOP = 3.2
+HOLLOW = False               # bricks, panels and roofs hollow (open underneath, like real Duplo)
+T_WALL = 1.2                 # wall thickness of hollow parts (3 perimeters with a 0.4 mm nozzle)
+T_TOP = 1.2                  # top of hollow parts
+ROOF_TOP = 0.65              # vertical thickness of hollow roofs (2 perimeters on the 36° wing slope)
+PLAN_XS, PLAN_YS = range(-1, 16), range(-3, 14)
+GUIDE_STEPS = [("step01_layer0", 0.6), ("step02_layer1", 1.5), ("step03_layer2_windows", 2.5),
+               ("step04_layer3", 3.5), ("step05_canopies", 3.9), ("step06_layer4", 4.5),
+               ("step07_wing_roof", 4.9), ("step08_layer5_windows", 5.5),
+               ("step09_layer6", 6.5), ("step10_tower_roof", 9)]
+
+HOLLOW_KINDS = ()
+if VARIANT in ("light", "light_detail"):
+    # the full kit, unchanged outside: only the inside of the parts is hollow
+    HOLLOW = True
+    T_WALL = T_TOP = 0.9     # 2 perimeters of 0.45 mm (PrusaSlicer default with a 0.4 mm nozzle)
+    # (window panels are nearly all window: a cavity in them would save nothing)
+    HOLLOW_KINDS = ("brick", "bay")
+if VARIANT in ("light_detail", "detail"):
+    # the same kit (same parts, same split) with a richer facade: profiled cornices and window
+    # trims, glazing bars, grilles, door panels, brick quoins, rounder stones, roof tiles with
+    # ridge and hip caps, gutters, downpipes, a corbelled chimney (house/build_house.py, DETAIL);
+    # "detail" (solid) only serves to check the hollowing with compare_variants.py
+    D.DETAIL = True
+elif VARIANT not in ("full", "light"):
+    sys.exit(f"unknown variant {VARIANT!r} (use full, light or light_detail)")
+
+TW_I0 = min(i for i, _ in MASSES["tower"])      # first and last column of the tower
+TW_I1 = max(i for i, _ in MASSES["tower"])
+WING_TOP, TOWER_TOP, CANOPY_C = TOP["wing"], TOP["tower"], TOP["porch"]
 SOCKET_ZONE = (SOCKET_H + 1.5) / MM      # above the part bottom it must be solid (sockets + 1.5 mm)
 
 
@@ -129,8 +169,9 @@ def rail_for(z0_window, part_bottom):
 
 def duplo_layout(c):
     """Windows for the Duplo version: exactly centred on the panels, see-through, narrower surrounds."""
-    zs = {"GF": D.GF, "FF": D.FF, "PORCH": (D.GF[0], D.GF[1] - 0.2), "DOOR": (D.PLINTH, 3.2)}
+    zs = {"GF": D.GF, "FF": D.FF, "PORCH": (D.GF[0], D.GF[1] - 0.2), "DOOR": (D.PLINTH, DOOR_TOP)}
     W = []
+    det = getattr(D, "DETAIL", False)
     for pid, cells, c0, c1, face, wins in PANELS:
         # the through opening must pass the inner face of the panel, but not into the neighbouring cell
         nx, ny = NORMALS[face]
@@ -144,15 +185,32 @@ def duplo_layout(c):
                 continue
             u, zk, width, kw = w
             kw = dict(kw)
+            if det:
+                if pid == "O-03":       # the group gets one sill, frieze and cornice (below)
+                    kw.update(head=False, sill=False)
+                elif pid == "O-05":     # barred windows on the garden side (photographs)
+                    kw["grille"] = 3
+                elif pid == "D-01":
+                    kw["panels"] = True
             kw.setdefault("through", not kw.get("door"))
             if kw["through"]:
                 kw["depth"] = through_depth
-            kw["rail"] = rail_for(zs[zk][0], c0)
+            # a solid bottom rail only under through openings (a recessed door keeps the wall behind it)
+            kw["rail"] = rail_for(zs[zk][0], c0) if kw["through"] else 0.0
             W.append(("window", c[face], u, zs[zk], width, kw))
+    if det:
+        # O-03, the coupled windows on the street (as photographed): a continuous sill under both
+        # windows and the blind panel, and a frieze with a head cornice over the whole group
+        f, uc, z1 = c["N_lw"], G(3.5), D.GF[1] + D.SURROUND
+        half = 0.78 + 0.36 + D.SURROUND
+        W += [("sill", f, uc - half - 0.05, uc + half + 0.05, D.GF[0]),
+              ("frieze", f, uc - half, uc + half, z1, z1 + 0.08),
+              ("cornice", f, uc - half - 0.07, uc + half + 0.07, z1 + 0.08)]
     # cellar door in the porch (recessed, in the plinth brick)
     # shallow (1.5 mm) so that a wall remains between the recess and the socket underneath
-    W.append(("window", c["S_po"], G(6), (0.06, 0.85), 0.7,
-              dict(surround=False, transom=False, door=True, recess=0.08)))
+    W.append(("window", c["S_po"], CELLAR[0], (0.06, 0.85), 0.7,
+              dict(surround=False, transom=False, door=True, recess=CELLAR[1],
+                   **(dict(planks=5, jambs=True) if det else {}))))
     for spec in bh.bay_windows(c, through=True):
         spec[5]["rail"] = rail_for(D.GF[0], BAY_UNIT[2])
         W.append(spec)
@@ -163,11 +221,11 @@ def duplo_layout(c):
 D.WINDOW_LAYOUT = duplo_layout
 
 WALL_SET = ["Wing_west", "Tower_east", "Porch", "Bay", "Cornices", "Plinth_stones",
-            "Window_frames", "Window_trims", "Lettering_BLAZENKA"]
+            "Window_frames", "Window_trims", "Lettering_BLAZENKA", "Downpipes"]
 ROOF_SET = ["Roof_wing", "Roof_tower", "Gable_west", "Dormer_north", "Dormer_north_roof",
             "Dormer_south", "Dormer_south_roof", "Tower_dormer_south", "Tower_dormer_south_roof",
             "Tower_dormer_north", "Tower_dormer_north_roof", "Chimney", "Finials",
-            "Window_frames", "Window_trims"]
+            "Window_frames", "Window_trims", "Roof_caps", "Gutters"]
 
 
 # ---------------------------------------------------------------- Blender helpers
@@ -543,6 +601,20 @@ def region_object(name, H, z0, z1, coll, grow=-GAP):
     return mesh_from(mb, name, coll)
 
 
+def ring_region(name, H, z0, z1, coll):
+    """Like region_object, but the set of half-cells may enclose holes (a ring of walls)."""
+    outer, holes = bh.MB(), bh.MB()
+    for loop in grid_loops(H):
+        pts = [(x * PITCH / 2, y * PITCH / 2) for x, y in loop]
+        (outer if bh.polygon_area(pts) > 0 else holes).vprism(pts, z0, z1)
+    ob = mesh_from(outer, name, coll)
+    if holes.verts:
+        o = mesh_from(holes, name + "_holes", coll)
+        boolean(ob, "DIFFERENCE", o)
+        remove(o)
+    return ob
+
+
 # ---------------------------------------------------------------- connectors
 def center(c):
     return ((c[0] + 0.5) * PITCH, (c[1] + 0.5) * PITCH)
@@ -579,6 +651,8 @@ def slot_cavity(cells, z0):
         rects.append((min(ax, bx) - h, max(ax, bx) + h, min(ay, by) - h, max(ay, by) + h))
     sub = bh.MB()
     for loop in rect_union_loops(rects):
+        if HOLLOW and bh.polygon_area(loop) < 0:
+            continue        # the hole in the middle of a 2×2 block (a hollow part is open there anyway)
         sub.vprism(loop, z0 - 1, z0 + SOCKET_H)
     pins = bh.MB()
     for a, b in adjacent_pairs(cells):
@@ -603,6 +677,286 @@ def round_sockets(cells, z0, teardrop=None):
             pts.append((cx + r * math.cos(a), cy + r * math.sin(a)))
         mb.vprism(pts, z0 - 1, z0 + SOCKET_H)
     return mb
+
+
+# ---------------------------------------------------------------- hollow parts (variant "light")
+def cell_halfcells(cells):
+    return {(2 * i + a, 2 * j + b) for i, j in cells for a in (0, 1) for b in (0, 1)}
+
+
+def opening_boxes(margin, z0, z1):
+    """Openings of the facade (windows, doors, niches) as boxes through the wall, in mm:
+    list of (face in mm, u0, u1, z0, z1, d0, d1). For a part spanning z0..z1: a box ending
+    less than 3 mm from the socket zone or from the top plate is extended through it
+    (no thin slices of the cavity are left)."""
+    out = []
+    for face, u0, u1, oz0, oz1 in bh.OPENINGS:
+        f = bh.Face((face.p0[0] * MM, face.p0[1] * MM), face.t, face.n)
+        a, b = (oz0 - margin) * MM, (oz1 + margin) * MM
+        if a < z0 + SOCKET_H + 3:
+            a = min(a, z0 - 1)
+        if b > z1 - T_TOP - 3:
+            b = max(b, z1 + 1)
+        out.append((f, (u0 - margin) * MM, (u1 + margin) * MM, a, b, -(P + 0.2) * MM, 0.5 * MM))
+    return out
+
+
+def erode(cav, piece, z0, cells, coll, diagonal=False):
+    """Cut the cavity back so it keeps T_WALL from every side face of the part and T_TOP from its
+    top and bottom faces (grooves between stones, recesses, engraved labels, angled walls):
+    the cavity is intersected with copies of the part shifted by those amounts. The part is
+    extended downwards first, so the cavity stays open at the bottom."""
+    if os.environ.get("KIT_TRACE") == piece.name:
+        dbg("piece", piece)
+        dbg("cavity", cav)
+    ext = duplicate(piece, "erode_ext", coll)
+    cleanup(ext)            # the shifted copies must be closed, or the exact booleans fail
+    if os.environ.get("KIT_TRACE") == piece.name:
+        dbg("ext", ext)
+    slab = region_object("erode_slab", cell_halfcells(cells), z0 - 3, z0 + 1, coll)
+    boolean(ext, "UNION", slab)
+    remove(slab)
+    # 0.02 mm short of T_WALL / T_TOP: where the cavity is already that far from a flat face,
+    # the shifted face stays just outside it (coplanar faces would break the exact boolean)
+    w, h = T_WALL - 0.02, T_TOP - 0.02
+    shifts = [(w, 0.011, 0.007), (-w, -0.007, 0.013), (0.013, w, -0.009),
+              (-0.009, -w, 0.011), (0.007, 0.009, h), (-0.011, 0.013, -h)]
+    if diagonal:
+        # angled walls and sloped caps (the bay): also the 12 edge diagonals of a cube
+        d = w / math.sqrt(2)
+        jit = iter([0.003, -0.004, 0.005, -0.002, 0.006, -0.003, 0.002, -0.005, 0.004, -0.006,
+                    0.001, -0.001])
+        for a_, b_ in ((0, 1), (0, 2), (1, 2)) if diagonal == "3d" else ((0, 1),):
+            for sa in (1, -1):
+                for sb in (1, -1):
+                    v = [0.0, 0.0, 0.0]
+                    v[a_], v[b_] = sa * d, sb * d
+                    v[3 - a_ - b_] = next(jit)
+                    shifts.append(tuple(v))
+        if diagonal == "3d":
+            # and the 8 corner diagonals
+            c = w / math.sqrt(3)
+            shifts += [(sx * c + 0.001 * i, sy * c, sz * c) for i, (sx, sy, sz) in enumerate(
+                (sx, sy, sz) for sx in (1, -1) for sy in (1, -1) for sz in (1, -1))]
+    for t in shifts:
+        sh = duplicate(ext, "erode_shift", coll)
+        sh.data.transform(Matrix.Translation(Vector(t)))
+        boolean(cav, "INTERSECT", sh, use_self=True)
+        remove(sh)
+        tidy(cav)
+        if os.environ.get("KIT_TRACE") == piece.name:
+            dbg(f"erode {t}", cav)
+    remove(ext)
+
+
+def hollow_walls(piece, u, z0, z1, coll, keep_boxes=()):
+    """Hollow out a brick or the bay: walls T_WALL thick, top T_TOP, open underneath. Around
+    windows, doors and niches the wall stays solid (opening + T_WALL); keep_boxes (behind the
+    engraved part number) stay solid too. The cavity keeps T_WALL from the real surface of the
+    part, grooves and angled walls included."""
+    cells = list(u["cells"])
+    cav = region_object("cavity", cell_halfcells(cells), z0 - 1, z1 - T_TOP, coll,
+                        grow=-(GAP + T_WALL))
+    # the bay itself (full of window openings) with the horizontal diagonals only: the 3D ones make
+    # the exact boolean fail on it
+    diag = any(c in NO_STUD for c in cells) and ("xy" if u["kind"] == "bay" else "3d")
+    erode(cav, piece, z0, cells, coll, diagonal=diag)
+    if not cav.data.vertices:
+        remove(cav)
+        return
+    vs = [v.co for v in cav.data.vertices]
+    lo = [min(v[k] for v in vs) for k in range(3)]
+    hi = [max(v[k] for v in vs) for k in range(3)]
+    keep = bh.MB()
+    for f, u0, u1, oz0, oz1, d0, d1 in opening_boxes(T_WALL / MM, z0, z1):
+        pts = [f.pt(uu, zz, dd) for uu in (u0, u1) for zz in (oz0, oz1) for dd in (d0, d1)]
+        if all(max(p[k] for p in pts) > lo[k] and min(p[k] for p in pts) < hi[k] for k in range(3)):
+            keep.lprism(f, [(u0, oz0), (u1, oz0), (u1, oz1), (u0, oz1)], d0, d1)
+    for blo, bhi in keep_boxes:
+        keep.box((blo[0], bhi[0]), (blo[1], bhi[1]), (blo[2], bhi[2]))
+    if keep.verts:
+        o = mesh_from(keep, "keep_solid", coll)
+        boolean(cav, "DIFFERENCE", o, use_self=True)
+        remove(o)
+        # pockets of the cavity that do not reach down to the opening underneath would be sealed
+        # voids: they stay solid
+        bm = bmesh.new()
+        bm.from_mesh(cav.data)
+        bm.faces.ensure_lookup_table()
+        seen = set()
+        for f in bm.faces:
+            if f.index in seen:
+                continue
+            comp, stack = [], [f]
+            seen.add(f.index)
+            while stack:
+                g = stack.pop()
+                comp.append(g)
+                for e in g.edges:
+                    for h2 in e.link_faces:
+                        if h2.index not in seen:
+                            seen.add(h2.index)
+                            stack.append(h2)
+            if min(v.co.z for g in comp for v in g.verts) > z0 + SOCKET_H - 0.1:
+                bmesh.ops.delete(bm, geom=comp, context="FACES")
+        bm.to_mesh(cav.data)
+        bm.free()
+    boolean(piece, "DIFFERENCE", cav)
+    remove(cav)
+
+
+RIB_W = 4.0                  # width of the ribs that grip a stud in a hollow part (mm)
+LIFT = EPS + 0.02            # bottom of parts added onto a wall: not coplanar with the part's bottom
+
+
+def socket_ribs(cells, z0):
+    """Ribs on the inside of the walls of a hollow part, one on each side of every stud socket that
+    faces a wall (towards a neighbouring cell of the same part the studs are held by the pins).
+    Each rib reaches from the wall to the socket line (SOCKET_W)."""
+    mb = bh.MB()
+    s = set(cells)
+    reach = PITCH / 2 - GAP - T_WALL + 0.3              # from the socket centre into the wall
+    for c in conn(cells):
+        cx, cy = center(c)
+        for dx, dy in NB4:
+            if add(c, (dx, dy)) in s:
+                continue
+            a, b = SOCKET_W / 2 + 0.02, reach     # not coplanar with the socket cut
+            if dx:
+                xs = sorted((cx + dx * a, cx + dx * b))
+                mb.box(xs, (cy - RIB_W / 2, cy + RIB_W / 2), (z0 + LIFT, z0 + SOCKET_H + 0.3))
+            else:
+                ys = sorted((cy + dy * a, cy + dy * b))
+                mb.box((cx - RIB_W / 2, cx + RIB_W / 2), ys, (z0 + LIFT, z0 + SOCKET_H + 0.3))
+    return mb
+
+
+def hollow_pins(cells, z0, z1):
+    """Pins between the studs of a hollow part: tubes from the bottom up to the top plate, or up to
+    the solid wall under a window (a pin must never stand in an opening)."""
+    mb = bh.MB()
+    boxes = opening_boxes(T_WALL / MM, z0, z1)
+    for a, b in adjacent_pairs(conn(cells)):
+        (ax, ay), (bx, by) = center(a), center(b)
+        x, y = (ax + bx) / 2, (ay + by) / 2
+        top = z1 - T_TOP + 0.5
+        for f, u0, u1, oz0, oz1, d0, d1 in boxes:
+            uu = (x - f.p0[0]) * f.t[0] + (y - f.p0[1]) * f.t[1]
+            dd = (x - f.p0[0]) * f.n[0] + (y - f.p0[1]) * f.n[1]
+            if u0 <= uu <= u1 and d0 <= dd <= d1 and oz1 > z0 and oz0 < top:
+                top = min(top, oz0 + 0.5)
+        if top > z0 + SOCKET_H:
+            mb.tube(x, y, PIN_D / 2, 2.0, z0 + EPS, top)
+        else:
+            mb.cylinder(x, y, PIN_D / 2, z0 + EPS, z0 + SOCKET_H + 0.5)
+    return mb
+
+
+def dbg(tag, ob):
+    if os.environ.get("KIT_DEBUG"):
+        print(f"    [{tag}] non-manifold / volume / shells:", mesh_stats(ob.data))
+
+
+def tidy(ob, dist=1e-3):
+    """Weld near-coincident vertices left by stacked booleans and drop degenerate faces."""
+    bm = bmesh.new()
+    bm.from_mesh(ob.data)
+    bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=dist)
+    bmesh.ops.dissolve_degenerate(bm, edges=bm.edges, dist=dist)
+    bm.to_mesh(ob.data)
+    bm.free()
+
+
+def hollow_roof(piece, u, z0, coll, solid_objs, clip_objs):
+    """Hollow roof, open underneath. The cavity is the roof eroded by T_WALL sideways (in X and Y)
+    and by ROOF_TOP downwards, so each printed layer of a slope is exactly 2 perimeters wide and
+    the slicer adds no solid infill; the underside of a slope is parallel to it (the wing roof:
+    about 54° from vertical, a shift of 0.27 mm per 0.2 mm layer, which prints without supports)."""
+    v = ROOF_TOP
+    if u["id"] == "S-01":
+        foot = [c for c in MASSES["wing"] if c[0] < TW_I0]
+    else:
+        foot = sorted(MASSES["tower"])
+    # eroded is the part itself, limited to its main roof surfaces: the dormers and the chimney
+    # stay solid above the slope (inside a dormer roof of 22° the ceiling would overhang 68°)
+    slab = region_object("roof_slab", cell_halfcells(foot), z0 - 3, z0 + 1, coll)
+    dbg("roof", piece)
+    ext = duplicate(piece, "roof_ext", coll)
+    boolean(ext, "UNION", slab)
+    main = join(clip_objs, "roof_main", coll)
+    boolean(main, "UNION", slab, use_self=True)
+    boolean(ext, "INTERSECT", main, use_self=True)
+    remove(main)
+    remove(slab)
+    tidy(ext)
+    dbg("ext", ext)
+    cav = duplicate(ext, "roof_cavity", coll)
+    # tiny extra offsets keep the shifted copies from having faces exactly coplanar with the original
+    shifts = [(0.011, 0.007, v), (T_WALL, 0.013, 0.009), (-T_WALL, -0.009, 0.013),
+              (0.007, T_WALL, 0.011), (-0.017, -T_WALL - 0.003, 0.019)]
+    if getattr(D, "DETAIL", False):
+        # also T_WALL above every downward face (the heads of the gable windows, under deeper
+        # window trims); the underside of the roof is the slab, so the cavity stays open below
+        shifts.append((0.005, -0.006, -T_WALL))
+    for t in shifts:
+        sh = duplicate(ext, "roof_shift", coll)
+        sh.data.transform(Matrix.Translation(-Vector(t)))
+        boolean(cav, "INTERSECT", sh, use_self=True)
+        remove(sh)
+        tidy(cav)
+        dbg("cav", cav)
+    remove(ext)
+    # with details: the part as it was before hollowing, so the stud tubes stay inside it (the
+    # clip below is lowered 0.4 mm and would let a tube into the head of a gable window)
+    whole = duplicate(piece, "roof_whole", coll) if getattr(D, "DETAIL", False) else None
+    if u["id"] == "S-01":
+        # next to the tower the wing roof is cut flat at the tower floor: under that 8 mm strip
+        # the cavity ends in a 45° chamfer (a flat ceiling there would hang free over the cavity)
+        x1, x2 = TW_I0 * PITCH - PITCH / 2 - GAP, TW_I0 * PITCH
+        zt = TOWER_TOP * BRICK - ROOF_TOP
+        mb = bh.MB()
+        prof = [(x1 - 0.01, zt + 1), (x2 + 1, zt + 1), (x2 + 1, zt - (x2 + 1 - x1))]
+        mb.prism([(x, -60, z) for x, z in prof], [(x, 300, z) for x, z in prof])
+        o = mesh_from(mb, "roof_chamfer", coll)
+        boolean(cav, "DIFFERENCE", o)
+        remove(o)
+    # dormers and the chimney stay solid (small, and full of windows and edges)
+    for ob in solid_objs:
+        d = duplicate(ob, "roof_keep", coll)
+        boolean(cav, "DIFFERENCE", d, use_self=True)
+        remove(d)
+    # nothing hollow above the ridge (finials, the chimney top)
+    if u["id"] == "S-01":
+        ridge = D.LW_RIDGE * MM
+    else:
+        ridge = (D.TW_EAVE + (D.TW_X[1] - D.TW_X[0] + 2 * D.OVERHANG) / 2 * math.tan(D.TW_PITCH)) * MM
+    top = box_obj("roof_top", (-100, 400), (-100, 400), (ridge - 1.3, ridge + 100), coll)
+    boolean(cav, "DIFFERENCE", top)
+    remove(top)
+    tidy(cav)
+    dbg("cav final", cav)
+    boolean(piece, "DIFFERENCE", cav)
+    remove(cav)
+    dbg("hollow", piece)
+    # a tube round every stud socket, from the bottom up into the shell (the holes are cut later)
+    tubes = bh.MB()
+    for c in conn(u["cells"]):
+        cx, cy = center(c)
+        tubes.tube(cx, cy, ROUND_SOCKET_D / 2 + T_WALL, ROUND_SOCKET_D / 2 - 0.5, z0 + LIFT, z0 + 60)
+    o = mesh_from(tubes, "roof_tubes", coll)
+    # clipped by the main roof surfaces (without dormers) lowered 0.4 mm: the tubes end inside the
+    # shell, not on its outer surface
+    solid = join(clip_objs, "roof_solid", coll)
+    solid.data.transform(Matrix.Translation((0, 0, -0.4)))
+    boolean(o, "INTERSECT", solid, use_self=True)
+    if whole is not None:
+        boolean(o, "INTERSECT", whole)
+        remove(whole)
+    dbg("tubes", o)
+    boolean(piece, "UNION", o)
+    dbg("with tubes", piece)
+    remove(o)
+    remove(solid)
 
 
 def label_top(text, cells, z, coll):
@@ -630,11 +984,11 @@ def label_top(text, cells, z, coll):
     return t
 
 
-def label_obj(text, cells, inner, z, coll):
+def label_obj(text, cells, inner, z, coll, size=LABEL_SIZE):
     """Engraved label on the inner side (inner = direction into the house)."""
     cu = bpy.data.curves.new("label", "FONT")
     cu.body = text
-    cu.size = LABEL_SIZE
+    cu.size = size
     cu.font = label_font()
     cu.align_x = "CENTER"
     cu.align_y = "CENTER"
@@ -679,8 +1033,24 @@ def cleanup(ob):
     bm = bmesh.new()
     bm.from_mesh(ob.data)
     # merge vertices closer than 2 µm (otherwise degenerate triangles end up in the STL)
-    bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=2e-3)
-    bmesh.ops.dissolve_degenerate(bm, edges=bm.edges, dist=2e-3)
+    # (hollow parts go through more booleans: 5 µm)
+    weld = 5e-3 if HOLLOW else 2e-3
+    bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=weld)
+    bmesh.ops.dissolve_degenerate(bm, edges=bm.edges, dist=weld)
+    if HOLLOW:
+        # triangulate as the STL will be, then drop pairs of coincident triangles (zero-thickness
+        # fins that a self-touching n-gon leaves after triangulation)
+        bmesh.ops.triangulate(bm, faces=bm.faces[:])
+        by_verts = {}
+        for f in bm.faces:
+            by_verts.setdefault(frozenset(v.index for v in f.verts), []).append(f)
+        fins = [f for fs in by_verts.values() if len(fs) == 2 for f in fs]
+        if fins:
+            bmesh.ops.delete(bm, geom=fins, context="FACES_ONLY")
+        # tiny holes (a few µm) that stacked booleans leave behind are closed again
+        open_edges = [e for e in bm.edges if len(e.link_faces) == 1]
+        if open_edges:
+            bmesh.ops.holes_fill(bm, edges=open_edges, sides=6)
     loose = [e for e in bm.edges if not e.link_faces]
     bmesh.ops.delete(bm, geom=loose, context="EDGES")
     bmesh.ops.delete(bm, geom=[v for v in bm.verts if not v.link_edges], context="VERTS")
@@ -705,6 +1075,11 @@ def cleanup(ob):
     for vol, comp in shells[1:]:
         if vol < 0.05 * shells[0][0]:
             removed.append(round(vol, 2))
+            if os.environ.get("KIT_DEBUG"):
+                cs = [v.co for f in comp for v in f.verts]
+                print(f"    {ob.name}: removed {vol:.1f} mm³, box",
+                      [round(min(c[k] for c in cs), 1) for k in range(3)],
+                      [round(max(c[k] for c in cs), 1) for k in range(3)])
             bmesh.ops.delete(bm, geom=comp, context="FACES")
     bm.to_mesh(ob.data)
     bm.free()
@@ -742,10 +1117,13 @@ def main():
     pcoll = bpy.data.collections.new("Parts")
     scene.collection.children.link(pcoll)
 
-    wall_src = join([src[n] for n in WALL_SET], "wall_source", coll_t)
+    wall_src = join([src[n] for n in WALL_SET if n in src], "wall_source", coll_t)
     # wing roof only within the extent of its part (x < tower face) -> subtracted from the tower's upper floor
-    wing_roof = duplicate(src["Roof_wing"], "wing_roof_clip", coll_t)
-    cb = box_obj("clip", (-60, 7 * PITCH), (-80, 300), (0, 400), coll_t)
+    # with tiles: the smooth roof, which lies above every tile (shifting the tiled roof up would
+    # leave no clearance at the vertical risers of the courses)
+    wing_roof = duplicate(src["Roof_wing_base" if getattr(D, "DETAIL", False) else "Roof_wing"],
+                          "wing_roof_clip", coll_t)
+    cb = box_obj("clip", (-60, TW_I0 * PITCH), (-80, 300), (0, 400), coll_t)
     boolean(wing_roof, "INTERSECT", cb)
     remove(cb)
     # 0.3 mm clearance above the roof: a copy shifted upwards is subtracted as well
@@ -774,8 +1152,12 @@ def main():
     make_unit(BAY_UNIT[0], "bay", BAY_UNIT[1], BAY_UNIT[2], BAY_UNIT[3], studs=True,
               label=False)
     for u in units:
-        for c in range(u["c0"], u["c1"]):
-            piece_halfcells(u["cells"], union_at(c), claims[c])
+        # a panel takes the facade rim only where no panel placed before it has taken it,
+        # in every one of its layers (a rim piece it cannot have in all of them is given back)
+        per = {c: piece_halfcells(u["cells"], union_at(c), claims[c]) for c in range(u["c0"], u["c1"])}
+        u["H"] = set.intersection(*per.values())
+        for c, Hc in per.items():
+            claims[c] -= Hc - u["H"]
 
     # --- bricks layer by layer
     studs_top = {}                   # cells with a stud on the top edge of layer c-1
@@ -785,11 +1167,14 @@ def main():
         studs_below = union_at(0) if c == 0 else studs_top[c]
         pieces = []
         # porch: one brick per layer (2×3 without windows and doors)
+        porch_rest = set()
         if c < TOP["porch"]:
             cells = sorted(MASSES["porch"] - occupied)
-            if cells:
+            if len(cells) >= 3:
                 pieces.append(cells)
-        tower_wing = set()
+            else:                    # too few for a brick of its own: joined to the house walls
+                porch_rest = set(cells)
+        tower_wing = set(porch_rest)
         for m in ("tower", "wing"):
             if c < TOP[m]:
                 tower_wing |= boundary(m)
@@ -797,7 +1182,7 @@ def main():
         # bay: in layers 0 and 1 together with the tower's east wall as a 2×4 block
         # (the bay corners have no studs, so the block sits on 6 studs)
         if c < TOP["bay"] and not (MASSES["bay"] & occupied):
-            bay2 = sorted(MASSES["bay"] | {(12, j) for j in (2, 3, 4, 5)})
+            bay2 = sorted(MASSES["bay"] | {(TW_I1, j) for _, j in MASSES["bay"]})
             pieces.append(bay2)
             tower_wing -= set(bay2)
         CONCAVE_EDGES.clear()
@@ -814,23 +1199,25 @@ def main():
                             for cell in conn(u["cells"])}
 
     # --- canopies, roofs, stairs
-    cap_top = 4 * MM + CAP_T * MM
-    make_unit("T-01", "canopy", sorted(MASSES["porch"]), 4, 4, socket="round", order=3.9,
-              label=False, top=cap_top)
-    make_unit("T-02", "canopy", sorted(MASSES["bay"]), 4, 4, socket="round", order=3.9,
-              label=False, top=cap_top)
-    make_unit("S-01", "roof", sorted(c for c in wall_cells_c[4] if c[0] < 7), 5, 5,
-              socket="round", order=4.9, label=False)
-    make_unit("S-02", "roof", sorted(wall_cells_c[6]), 7, 7, socket="round", order=7.9,
-              label=False)
-    make_unit("SCH", "stairs", [(3, -1), (4, -1)], 0, 1, order=0.6, label=False)
+    cap_z = CANOPY_C * BRICK
+    cap_top = cap_z + CAP_T * MM
+    make_unit("T-01", "canopy", sorted(MASSES["porch"]), CANOPY_C, CANOPY_C, socket="round",
+              order=CANOPY_C - 0.15, label=False, top=cap_top)
+    make_unit("T-02", "canopy", sorted(MASSES["bay"]), CANOPY_C, CANOPY_C, socket="round",
+              order=CANOPY_C - 0.15, label=False, top=cap_top)
+    make_unit("S-01", "roof", sorted(c for c in wall_cells_c[WING_TOP - 1]
+                                     if c[0] < TW_I0 and c in MASSES["wing"]),
+              WING_TOP, WING_TOP, socket="round", order=WING_TOP - 0.1, label=False)
+    make_unit("S-02", "roof", sorted(c for c in wall_cells_c[TOWER_TOP - 1] if c in MASSES["tower"]),
+              TOWER_TOP, TOWER_TOP, socket="round", order=TOWER_TOP + 0.9, label=False)
+    make_unit("SCH", "stairs", STAIRS_CELLS, 0, 1, order=0.6, label=False)
 
     # --- geometry
     forbid = []                       # space of the canopies (layer 4 bricks must not enter it)
     for uid in ("T-01", "T-02"):
         u = next(x for x in units if x["id"] == uid)
-        H = piece_halfcells(u["cells"], union_at(3), None)
-        forbid.append(region_object("forbidden", H, 4 * MM - 1, u["top"] + GAP, coll_t, grow=GAP))
+        H = piece_halfcells(u["cells"], union_at(CANOPY_C - 1), None)
+        forbid.append(region_object("forbidden", H, cap_z - 1, u["top"] + GAP, coll_t, grow=GAP))
 
     slabs = {}
 
@@ -843,7 +1230,17 @@ def main():
             slabs[key] = s
         return slabs[key]
 
-    roof_src = join([src[n] for n in ROOF_SET], "roof_source", coll_t)
+    roof_src = join([src[n] for n in ROOF_SET if n in src], "roof_source", coll_t)
+
+    def roof_main(name):
+        """The main roof surfaces the cavity of a hollow roof is limited to. With tiles: the smooth
+        roof lowered by the depth of the tiles (course step + joint), so the shell is ROOF_TOP thick
+        under the deepest joint."""
+        if not getattr(D, "DETAIL", False):
+            return src[name]
+        ob = duplicate(src[name + "_base"], name + "_low", coll_t)
+        ob.data.transform(Matrix.Translation((0, 0, -(D.TILE[1] + D.TILE[4]) * MM)))
+        return ob
 
     for u in sorted(units, key=lambda x: x["order"]):
         kind = u["kind"]
@@ -852,29 +1249,40 @@ def main():
             if kind == "brick":
                 H = piece_halfcells(u["cells"], union_at(u["c0"]), claims[u["c0"]])
             else:
-                H = set()
-                for c in range(u["c0"], u["c1"]):
-                    H |= piece_halfcells(u["cells"], union_at(c), None)
+                H = u["H"]
             region = region_object("region", H, z0 + EPS, z1 - EPS, coll_t)
             piece = duplicate(slab(z0, z1, (u["c0"], u["c1"])), u["id"], pcoll)
             boolean(piece, "INTERSECT", region)
             remove(region)
-            if u["c1"] > 5:
+            if u["c1"] > WING_TOP:
                 boolean(piece, "DIFFERENCE", wing_roof)
                 boolean(piece, "DIFFERENCE", wing_roof_up)
-            if u["c0"] <= 4 < u["c1"]:
+            if u["c0"] <= CANOPY_C < u["c1"]:
                 for f in forbid:
                     boolean(piece, "DIFFERENCE", f)
+            if HOLLOW and kind in HOLLOW_KINDS:
+                keep = []
+                if u["label"] and not u["normal"]:
+                    # the part number is engraved later: solid wall behind it
+                    side = inner_side(u["cells"], wall_cells_c[u["c0"]], union_at(u["c0"]))
+                    if side:
+                        t = label_obj(u["id"], side[1], side[0], z0 + SOCKET_H + 6.5, coll_t)
+                        lv = [v.co for v in t.data.vertices]
+                        m = Vector((T_WALL, T_WALL, T_WALL))
+                        keep.append((Vector([min(v[k] for v in lv) for k in range(3)]) - m,
+                                     Vector([max(v[k] for v in lv) for k in range(3)]) + m))
+                        remove(t)
+                hollow_walls(piece, u, z0, z1, coll_t, keep)
         elif kind == "canopy":
-            H = piece_halfcells(u["cells"], union_at(3), None)
-            region = region_object("region", H, 4 * MM + EPS, u["top"], coll_t)
-            piece = duplicate(slab(4 * MM, u["top"], "canopy"), u["id"], pcoll)
+            H = piece_halfcells(u["cells"], union_at(CANOPY_C - 1), None)
+            region = region_object("region", H, cap_z + EPS, u["top"], coll_t)
+            piece = duplicate(slab(cap_z, u["top"], "canopy"), u["id"], pcoll)
             boolean(piece, "INTERSECT", region)
             remove(region)
-            z0 = 4 * MM
+            z0 = cap_z
         elif kind == "roof":
-            x_tw = 7 * PITCH
-            zA, zB = 5 * BRICK, 7 * BRICK
+            x_tw = TW_I0 * PITCH
+            zA, zB = WING_TOP * BRICK, TOWER_TOP * BRICK
             if u["id"] == "S-01":
                 prof = [(-30, zA + EPS), (x_tw - GAP, zA + EPS), (x_tw - GAP, zB),
                         (x_tw - PITCH / 2 - GAP, zB), (x_tw - PITCH / 2 - GAP, 400), (-30, 400)]
@@ -887,9 +1295,16 @@ def main():
             piece = duplicate(roof_src, u["id"], pcoll)
             boolean(piece, "INTERSECT", region, use_self=True)
             remove(region)
+            if u["id"] == "S-01" and WING_TOP == CANOPY_C:
+                for f in forbid:            # the wing eave would reach over the canopies
+                    boolean(piece, "DIFFERENCE", f)
+            if HOLLOW:
+                keep = []
+                clip = ([roof_main("Roof_wing"), src["Gable_west"]] if u["id"] == "S-01"
+                        else [roof_main("Roof_tower")])
+                hollow_roof(piece, u, z0, coll_t, keep, clip)
         else:   # stairs
-            region = region_object("region", {(x, y) for x in range(6, 10) for y in (-2, -1)},
-                                   EPS, BRICK - EPS, coll_t)
+            region = region_object("region", cell_halfcells(STAIRS_CELLS), EPS, BRICK - EPS, coll_t)
             piece = duplicate(src["Stairs"], u["id"], pcoll)
             boolean(piece, "INTERSECT", region, use_self=True)
             remove(region)
@@ -900,6 +1315,11 @@ def main():
             o = mesh_from(sub, "socket", coll_t)
             boolean(piece, "DIFFERENCE", o)
             remove(o)
+            if HOLLOW and u["kind"] in HOLLOW_KINDS:
+                pins = hollow_pins(u["cells"], z0, z1)
+                o = mesh_from(socket_ribs(u["cells"], z0), "ribs", coll_t)
+                boolean(piece, "UNION", o, use_self=True)
+                remove(o)
             if pins.verts:
                 o = mesh_from(pins, "pins", coll_t)
                 boolean(piece, "UNION", o)
@@ -915,6 +1335,7 @@ def main():
             remove(o)
         # label with the part number on the inside
         if u["label"]:
+            lsize = LABEL_SIZE
             if u["normal"]:
                 side, zl = "top", z1 - EPS
             else:
@@ -924,7 +1345,7 @@ def main():
                 if side == "top":
                     t = label_top(u["id"], u["cells"], zl, coll_t)
                 else:
-                    t = label_obj(u["id"], side[1], side[0], zl, coll_t)
+                    t = label_obj(u["id"], side[1], side[0], zl, coll_t, lsize)
                 lv = [v.co for v in t.data.vertices]
                 u["label_box"] = (Vector([min(v[k] for v in lv) for k in range(3)]) - Vector((.3, .3, .3)),
                                   Vector([max(v[k] for v in lv) for k in range(3)]) + Vector((.3, .3, .3)))
@@ -941,6 +1362,13 @@ def main():
                     bpy.data.meshes.remove(backup)
             else:
                 u["label"] = False
+        if os.environ.get("KIT_DUMP") and u["id"] in os.environ["KIT_DUMP"].split(","):
+            os.makedirs(os.path.join(OUT, "debug"), exist_ok=True)
+            bpy.ops.object.select_all(action="DESELECT")
+            piece.select_set(True)
+            bpy.context.view_layer.objects.active = piece
+            bpy.ops.wm.stl_export(filepath=os.path.join(OUT, "debug", f"{u['id']}.stl"),
+                                  export_selected_objects=True, ascii_format=False)
         u["removed"] = cleanup(piece)
         u["obj"] = piece
         print(f"  {u['id']:5s} {kind:8s} {len(u['cells'])} studs  {time.time() - t0:5.0f} s",
@@ -959,6 +1387,8 @@ def main():
     report = validate(units)
     export(units, report)
     calibration()
+    if VARIANT == "light":
+        test_bricks()
     single_color()
     bpy.ops.wm.save_as_mainfile(filepath=os.path.join(OUT, "kit.blend"))
     render_guide(units)
@@ -969,7 +1399,7 @@ def main():
 # ---------------------------------------------------------------- print orientation
 def print_matrix(u):
     """Matrix from the position in the house to the print position (no translation)."""
-    if u["kind"] == "panel":
+    if u["kind"] == "panel" and u["normal"]:
         n = Vector((u["normal"][0], u["normal"][1], 0))
         return n.rotation_difference(Vector((0, 0, 1))).to_matrix().to_4x4()
     return Matrix.Identity(4)
@@ -1002,9 +1432,29 @@ def validate(units):
         # overhangs in print position: faces with a normal more than 45° downwards, off the bed.
         # The ceiling of the stud socket (a 9.5 mm bridge) is counted separately.
         over, bridge = 0.0, 0.0
+        if HOLLOW:
+            ptree = BVHTree.FromPolygons([v.co.copy() for v in me.vertices],
+                                         [tuple(p.vertices) for p in me.polygons])
         for f in me.polygons:
             if f.normal.z < -0.74 and f.center.z > 0.3:
-                if u["socket"] in ("slot", "round") and abs(f.center.z - SOCKET_H) < 0.05:
+                if HOLLOW and f.normal.z >= -0.82:
+                    # inside a hollow part an overhang up to 55° from vertical is fine (the layer
+                    # moves by at most 0.29 mm, less than 2/3 of a 0.45 mm line)
+                    bridge += f.area
+                elif HOLLOW:
+                    # a bridge has material on both sides (in X or in Y) at most BRIDGE_MAX away
+                    q = Vector(f.center) - Vector((0, 0, 0.2))
+                    dirs = ((1, 0, 0), (0, 1, 0))
+                    sup = any(all(ptree.ray_cast(q, Vector(d) * sg, BRIDGE_MAX)[0] is not None
+                                  for sg in (1, -1)) for d in dirs)
+                    # a short overhang (relief, lettering) is fine too: wall less than 0.8 mm away
+                    sup = sup or any(ptree.ray_cast(q, Vector(d) * sg, 0.8)[0] is not None
+                                     for d in dirs for sg in (1, -1))
+                    if sup:
+                        bridge += f.area
+                    else:
+                        over += f.area
+                elif u["socket"] in ("slot", "round") and abs(f.center.z - SOCKET_H) < 0.05:
                     bridge += f.area
                 else:
                     over += f.area
@@ -1074,14 +1524,12 @@ def validate(units):
         if u["c0"] == 0 and u["kind"] in ("brick", "stairs", "panel"):
             n = len(conn(u["cells"]))         # on the base plate
         else:
-            n = sum(1 for c in conn(u["cells"]) if (c, u["c0"] if u["kind"] != "canopy" else 4)
-                    in studs)
+            n = sum(1 for c in conn(u["cells"]) if (c, u["c0"]) in studs)
         rep[u["id"]]["held_by_studs"] = n
         rep[u["id"]]["removed"] = u.get("removed")
         rep[u["id"]]["studs"] = len(u["cells"])
     # studs not covered by anything (visible) – for information only
-    sockets = {(c, u["c0"] if u["kind"] != "canopy" else 4) for u in units
-               for c in conn(u["cells"])}
+    sockets = {(c, u["c0"]) for u in units for c in conn(u["cells"])}
     free = sorted(k for k in studs if k not in sockets)
     rep["_collisions"] = collisions
     rep["_blocked"] = blocked
@@ -1141,7 +1589,8 @@ def export(units, rep):
         rows.append(dict(part=u["id"], kind=KIND_LABEL[u["kind"]], layer=u["c0"],
                          studs_top=len(conn(u["cells"])) if u["studs"] else 0,
                          sockets_bottom=len(conn(u["cells"])),
-                         print_orientation="flat (face up)" if u["kind"] == "panel" else "as built",
+                         print_orientation="flat (face up)" if u["kind"] == "panel" and u["normal"]
+                         else "as built",
                          print_size_mm=r["size"], file=f"stl/{fname}",
                          non_manifold_edges=r["non_manifold"], overhang_mm2=r["overhang_mm2"],
                          held_by_studs=r["held_by_studs"],
@@ -1262,6 +1711,70 @@ def calibration():
     SOCKET_W, STUD_D = saved
 
 
+def test_bricks():
+    """Plain hollow 2×2, 2×3 and 2×4 bricks with walls of 0.9 mm (2 perimeters, the light kit) and
+    1.3 mm (3 perimeters), the thickness engraved on the side: print them to try the fit and the
+    strength before printing the whole light kit. Each brick is built like a hollow brick of the
+    kit (socket ribs, hollow pins, ring studs); test_bricks_plate.stl holds all six."""
+    global T_WALL, T_TOP
+    tdir = os.path.join(OUT, "test_bricks")
+    os.makedirs(tdir, exist_ok=True)
+    for f in os.listdir(tdir):
+        os.remove(os.path.join(tdir, f))
+    coll = tmp_coll()
+    saved = T_WALL, T_TOP, bh.OPENINGS
+    bh.OPENINGS = []                       # no facade here: nothing to keep solid
+    plate = []
+    for row, t in enumerate((0.9, 1.3)):
+        T_WALL = T_TOP = t
+        for col, n in enumerate((2, 3, 4)):
+            cells = [(i, j) for i in range(n) for j in range(2)]
+            name = f"test_{n}x2_wall{t:.1f}"
+            ob = box_obj(name, (GAP, n * PITCH - GAP), (GAP, 2 * PITCH - GAP), (EPS, BRICK - EPS),
+                         coll)
+            # the thickness on the front (-y) side, solid wall behind it
+            lab = label_obj(f"{t:.1f}", [(i, 0) for i in range(n)], (0, -1), SOCKET_H + 6.5, coll)
+            lv = [v.co for v in lab.data.vertices]
+            klo = [min(v[k] for v in lv) - t for k in range(3)]
+            khi = [max(v[k] for v in lv) + t for k in range(3)]
+            cav = box_obj("cavity", (GAP + t, n * PITCH - GAP - t), (GAP + t, 2 * PITCH - GAP - t),
+                          (-1, BRICK - t), coll)
+            keep = box_obj("keep", (klo[0], khi[0]), (-1, khi[1]), (klo[2], khi[2]), coll)
+            boolean(cav, "DIFFERENCE", keep)
+            remove(keep)
+            boolean(ob, "DIFFERENCE", cav)
+            remove(cav)
+            sub, _ = slot_cavity(cells, 0)
+            for mb, op in ((sub, "DIFFERENCE"), (socket_ribs(cells, 0), "UNION"),
+                           (hollow_pins(cells, 0, BRICK), "UNION"), (studs_mb(cells, BRICK), "UNION")):
+                o = mesh_from(mb, "part", coll)
+                boolean(ob, op, o, use_self=op == "UNION")
+                remove(o)
+            boolean(ob, "DIFFERENCE", lab)
+            remove(lab)
+            cleanup(ob)
+            bad, vol, shells = mesh_stats(ob.data)
+            print(f"  {name}: non-manifold {bad}, shells {shells}, {vol / 1000 * 1.24:.1f} g solid")
+            bpy.ops.object.select_all(action="DESELECT")
+            ob.select_set(True)
+            bpy.context.view_layer.objects.active = ob
+            bpy.ops.wm.stl_export(filepath=os.path.join(tdir, name + ".stl"),
+                                  export_selected_objects=True, ascii_format=False)
+            cp = duplicate(ob, name + "_p", coll)
+            cp.data.transform(Matrix.Translation(Vector((col * 75, row * 45, 0))))
+            plate.append(cp)
+            remove(ob)
+    bpy.ops.object.select_all(action="DESELECT")
+    for cp in plate:
+        cp.select_set(True)
+    bpy.context.view_layer.objects.active = plate[0]
+    bpy.ops.wm.stl_export(filepath=os.path.join(tdir, "test_bricks_plate.stl"),
+                          export_selected_objects=True, ascii_format=False)
+    for cp in plate:
+        remove(cp)
+    T_WALL, T_TOP, bh.OPENINGS = saved
+
+
 # ---------------------------------------------------------------- assembly guide
 def single_color():
     """Single filament colour: the same colour for all materials."""
@@ -1283,22 +1796,20 @@ def render_guide(units):
     target = (110, 90, 85)
     garden = (-190, -300, 230)
     street = (-150, 470, 230)
-    steps = [("step01_layer0", 0.6), ("step02_layer1", 1.5), ("step03_layer2_windows", 2.5),
-             ("step04_layer3", 3.5), ("step05_canopies", 3.9), ("step06_layer4", 4.5),
-             ("step07_wing_roof", 4.9), ("step08_layer5_windows", 5.5),
-             ("step09_layer6", 6.5), ("step10_tower_roof", 9)]
-    for name, limit in steps:
+    for name, limit in GUIDE_STEPS:
         for u in units:
             u["obj"].hide_render = u["order"] > limit
         bh.render_view(guide_dir, name, garden, target=target, clip_end=5000)
     for u in units:
         u["obj"].hide_render = False
     bh.render_view(guide_dir, "finished_street", street, target=target, clip_end=5000)
-    bh.render_view(guide_dir, "finished_garden", (40, -330, 150), target=(110, 90, 80), clip_end=5000)
+    bh.render_view(guide_dir, "finished_garden", (40, -330, 150), target=(110, 90, 80),
+                   clip_end=5000)
     bh.render_view(guide_dir, "finished_east", (480, -120, 200), target=target, clip_end=5000)
     for u in units:
         u["obj"].location.z = u["order"] * 26
-    bh.render_view(guide_dir, "exploded", (-480, -640, 640), target=(110, 90, 230), clip_end=5000)
+    bh.render_view(guide_dir, "exploded", (-480, -640, 640), target=(110, 90, 230),
+                   clip_end=5000)
     for u in units:
         u["obj"].location.z = 0
 
@@ -1308,7 +1819,7 @@ def plans(units):
     guide_dir = os.path.join(OUT, "guide")
     s = 26
     pal = ["#e8c07a", "#9fc5e8", "#b6d7a8", "#f4cccc", "#d9d2e9", "#ffe599", "#c9daf8", "#fce5cd"]
-    xs, ys = list(range(-1, 16)), list(range(-3, 14))
+    xs, ys = list(PLAN_XS), list(PLAN_YS)
     W, H = len(xs) * s + 40, len(ys) * s + 70
     X = lambda i: 20 + (i - xs[0]) * s
     Y = lambda j: 50 + (ys[-1] - j) * s
